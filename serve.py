@@ -15,6 +15,7 @@ import datetime
 import faulthandler
 import glob
 import json
+import math
 import os
 import queue
 import re
@@ -53,6 +54,7 @@ except:
 try:
     import tinykernels as tk
     import tinycomm as tc
+    import tinyquant as tq
     TRITON_KERNELS_AVAILABLE = True
 except Exception:
     TRITON_KERNELS_AVAILABLE = False
@@ -72,6 +74,14 @@ EXPERT_KEY = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj
 FUSED_KEY = re.compile(r"(layers\.\d+\.(?:self_attn|mlp))\.(q_proj|k_proj|v_proj|gate_proj|up_proj)\.(weight|bias)")
 FUSED_PARTS = {"q_proj": ("qkv_proj", 0), "k_proj": ("qkv_proj", 1), "v_proj": ("qkv_proj", 2),
                "gate_proj": ("gate_up_proj", 0), "up_proj": ("gate_up_proj", 1)}
+PREQUANTIZED = ("fp8", "awq", "gptq") # the checkpoint formats load_model reads
+
+def checkpoint_quant_method(model: str) -> str | None:
+    """
+    How a Hugging Face checkpoint's weights are stored, from its config.json: None for plain
+    floats, otherwise quantization_config.quant_method ("fp8", "gptq", "awq", ...)
+    """
+    return (getattr(AutoConfig.from_pretrained(model), "quantization_config", None) or {}).get("quant_method")
 
 @dataclass
 class Config:
@@ -92,7 +102,8 @@ class Config:
     tensor_parallel_size: int = 1 # split dense layers like Megatron
     expert_parallel: bool = False # MoE under tp > 1: whole experts per GPU instead of slicing every expert
     p2p_all_reduce: bool = True # tp > 1: our all-reduce over NVLink/P2P (tinycomm.py) instead of NCCL
-
+    quantize: str | None = None # "q8_0" convert every linear layer's weights into int8
+    gguf: str | None = None # weights from this llama.cpp .gguf file, and we get config/tokenizer from model
 
     def __post_init__(self):
         # if flash_attn not available dont use
@@ -109,6 +120,15 @@ class Config:
         # the P2P all-reduce is one of the Triton kernels: --no-triton-kernels means NCCL
         if not self.use_triton_kernels:
             self.p2p_all_reduce = False
+
+        # A GGUF's weights are already quantized, so its linear layers are built quantized too
+        if self.gguf is not None or checkpoint_quant_method(self.model) in PREQUANTIZED:
+            self.quantize = "q8_0"
+
+        # quantized layers can only run in triton kernels
+        if self.quantize is not None:
+            assert self.quantize == "q8_0", f"unknown --quantize {self.quantize!r} (supported: q8_0)"
+            assert self.use_triton_kernels, "--quantize needs the Triton kernels (drop --no-triton-kernels)"
 
         # set page size as small as possible based on backend
         if self.block_size == 0:
@@ -813,6 +833,11 @@ def rotary(x, cos, sin):
     cos, sin = cos[:, None], sin[:, None]
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).to(x.dtype)
 
+def make_linear(cfg, in_features: int, out_features: int, bias: bool = False):
+    if getattr(cfg, "quant", None) == "q8_0":
+        return tq.QLinear(in_features, out_features, bias)
+    return nn.Linear(in_features, out_features, bias=bias)
+
 class Attention(nn.Module):
     def __init__(self, cfg, layer_idx: int):
         super().__init__()
@@ -825,8 +850,8 @@ class Attention(nn.Module):
 
         ### q, k and v in ONE matmul (QKVParallelLinear from vLLM)
         self.qkv_sizes = [self.H * self.D, self.Hkv * self.D, self.Hkv * self.D]
-        self.qkv_proj = nn.Linear(cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias)
-        self.o_proj = nn.Linear(self.H * self.D, cfg.hidden_size, bias=False)
+        self.qkv_proj = make_linear(cfg, cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias)
+        self.o_proj = make_linear(cfg, self.H * self.D, cfg.hidden_size)
 
         self.qk_norm = cfg.model_type in ("qwen3", "qwen3_moe")  # Qwen3 normalizes q and k per head
         if self.qk_norm:
@@ -909,8 +934,8 @@ class MLP(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.gate_up_sizes = [cfg.intermediate_size, cfg.intermediate_size]
-        self.gate_up_proj = nn.Linear(cfg.hidden_size, 2 * cfg.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+        self.gate_up_proj = make_linear(cfg, cfg.hidden_size, 2 * cfg.intermediate_size)
+        self.down_proj = make_linear(cfg, cfg.intermediate_size, cfg.hidden_size)
 
     def forward(self, x):
         gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
@@ -1031,23 +1056,53 @@ class SparseMoE(nn.Module):
         super().__init__()
 
         ### Grab configuration shape
-        E, H, I = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
+        self.E = cfg.num_experts
+        self.H = cfg.hidden_size
+        self.I = cfg.moe_intermediate_size
         self.top_k = cfg.num_experts_per_tok
         self.norm_topk_prob = getattr(cfg, "norm_topk_prob", True) # apply softmax to topk router logits
 
         ### the router is tiny, every GPU keeps a full copy and routes every token ###
-        self.gate = nn.Linear(H, E, bias=False)
+        self.gate = nn.Linear(self.H, self.E, bias=False)
 
-        ### which experts live here: all of them, unless shard_config said otherwise (EP) ###
-        self.first_expert, self.num_local = getattr(cfg, "local_experts", (0, E))
-        self.expert_parallel = self.num_local < E
-        self.w13 = nn.Parameter(torch.empty(self.num_local, 2 * I, H))
-        self.w2 = nn.Parameter(torch.empty(self.num_local, H, I))
+        # get which experts this rank is responsible for
+        self.first_expert, self.num_local = getattr(cfg, "local_experts", (0, self.E))
+        self.expert_parallel = self.num_local < self.E
+
+        self.quant = getattr(cfg, "quant", None)
+        if self.quant:
+            self.w13_stack = tq.ExpertStack(self.num_local, 2 * self.I, self.H)
+            self.w2_stack = tq.ExpertStack(self.num_local, self.H, self.I)
+        else:
+            self.w13 = nn.Parameter(torch.empty(self.num_local, 2 * self.I, self.H))
+            self.w2 = nn.Parameter(torch.empty(self.num_local, self.H, self.I))
 
         ### global expert id -> local id on this GPU, or -1 if another GPU owns it ###
-        expert_map = torch.full((E,), -1, dtype=torch.long)
+        expert_map = torch.full((self.E,), -1, dtype=torch.long)
         expert_map[self.first_expert:self.first_expert + self.num_local] = torch.arange(self.num_local)
         self.register_buffer("expert_map", expert_map, persistent=False)
+
+    def expert_weights(self):
+        if self.quant:
+            return self.w13_stack.w, self.w2_stack.w
+        else:
+            return self.w13, self.w2
+
+    def _place(self, e, proj, w):
+        """
+        place expert e's gate/up/down into the stacked weights
+        """
+        I = self.I
+        if self.quant:
+            # proj is "gate_proj", "up_proj", "down_proj"
+            # gate and up share a matrix, so gate starts at 0, but up starts at I (halfway point)
+            stack, start = {"gate_proj": (self.w13_stack, 0), "up_proj": (self.w13_stack, I),
+                            "down_proj": (self.w2_stack, 0)}[proj]
+            stack.put(e, start, w)
+
+        else:
+            dst = {"gate_proj": self.w13[e, :I], "up_proj": self.w13[e, I:], "down_proj": self.w2[e]}[proj]
+            dst.copy_(w)
 
     def load_expert(self, expert: int, proj: str, fh, key: str, rank: int, tp: int) -> bool:
         """copy one checkpoint tensor (experts.{expert}.{proj}.weight) into the stacked weights"""
@@ -1056,36 +1111,45 @@ class SparseMoE(nn.Module):
             return False                          # another GPU's expert, don't even read it
 
         ### EP keeps whole experts. TP-MoE slices gate/up by rows and down by columns ###
-        ### exactly like the dense MLP, which load_shard does by name ###
+        ### exactly like the dense MLP, which load_shard does by name (quantized weights too) ###
         w = fh.get_tensor(key) if self.expert_parallel else load_shard(fh, key, rank, tp)
-
-        ### What is the input shape
-        I = self.w2.shape[-1]
-
-        ### Copy in both halves of the gate and up
-        if proj == "gate_proj":
-            self.w13[e, :I].copy_(w)
-        elif proj == "up_proj":
-            self.w13[e, I:].copy_(w)
-        else:
-            ### copy the out proj
-            self.w2[e].copy_(w)
-
+        self._place(e, proj, w)
         return True
 
+    def load_expert_weight(self, expert, proj, w, rank, tp):
+        """
+        load expert for a GGUF's expert, which comes stacked and already decoded. W is one expert
+        of shape [N x K] in the file's format
+        """
+        e = expert - self.first_expert
+        if not 0 <= e < self.num_local:
+            return False
+        if tp > 1 and not self.expert_parallel:
+            if proj == "down_proj":
+                n = w.shape[1] // tp
+                w = w[:, rank * n:(rank + 1) * n]
+            else:
+                n = w.shape[0] // tp
+                w = w[rank * n:(rank + 1) * n]
+        self._place(e, proj, w)
+        return True
+    
     def forward(self, x):
         if TRITON_KERNELS:
             ### the routing below in one kernel, then the fused expert GEMMs ###
             topk_weights, topk_ids = tk.moe_route(self.gate(x), self.top_k, self.norm_topk_prob,
                                                   self.expert_map)
 
+            w13, w2 = self.expert_weights()
+            fused_moe = tq.fused_moe if self.quant else tk.fused_moe
+
             # tensor parallel with our all-reduce: it sums each token's top_k expert rows too
             # one kernel instead of fused_moe's sum and then the all-reduce
             if TP_P2P is not None and TP_P2P.fits(x, 1):
-                rows = tk.fused_moe(x, self.w13, self.w2, topk_weights, topk_ids, sum_topk=False)
+                rows = fused_moe(x, w13, w2, topk_weights, topk_ids, sum_topk=False, num_experts=self.E)
                 return TP_P2P(rows, topk=self.top_k)
-            return tp_all_reduce(tk.fused_moe(x, self.w13, self.w2, topk_weights, topk_ids))
-
+            return tp_all_reduce(fused_moe(x, w13, w2, topk_weights, topk_ids, num_experts=self.E))
+        
         ### route: softmax over all experts, keep the top_k, optionally renormalize them ###
         probs = self.gate(x).float().softmax(-1)
         topk_weights, topk_ids = probs.topk(self.top_k, dim=-1)
@@ -1192,6 +1256,20 @@ def add_rmsnorm(norm: RMSNorm, x, residual):
     residual = x if residual is None else residual + x
     return norm(residual), residual
 
+def llama3_rope_scaling(inv_freq, rope):
+    """
+    llama 3.1 stretches rope to long contexts by frequency band
+    """
+    factor, low, high = rope["factor"], rope["low_freq_factor"], rope["high_freq_factor"]
+    old_context = rope["original_max_position_embeddings"]
+    wavelen = 2 * math.pi / inv_freq
+    scaled = torch.where(wavelen > old_context / low, inv_freq / factor, inv_freq)
+
+    smooth = (old_context / wavelen - low) / (high - low)
+    blended = (1 - smooth) * scaled / factor + smooth * scaled
+    in_between = (wavelen >= old_context / high) & (wavelen <= old_context / low)
+    return torch.where(in_between, blended, scaled)
+
 class Model(nn.Module):
     """Llama / Qwen2 / Qwen3 / Qwen3-MoE (the model_types in SUPPORTED_MODELS)"""
 
@@ -1213,16 +1291,19 @@ class Model(nn.Module):
             ### Also if tensor parallel, each worker will be responsible for a part of the 
             ### vocabulary (otherwise the full load only falls on rank 0) 
             per_rank_output = -(-cfg.vocab_size // TP_SIZE) # ceiling division
-            self.lm_head = nn.Linear(cfg.hidden_size, per_rank_output, bias=False)
+            self.lm_head = make_linear(cfg, cfg.hidden_size, per_rank_output)
 
         # RoPE table indexed by absolute position
         rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
-        assert rope.get("rope_type", "default") == "default", "only plain RoPE in this tutorial"
+        rope_type = rope.get("rope_type", rope.get("type", "default"))
+        assert rope_type in ("default", "llama3"), f"RoPE type {rope_type!r} isn't supported (default, llama3)"
         
         theta = getattr(cfg, "rope_theta", None) or rope.get("rope_theta", 10000.0)
         D = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
 
         inv_freq = 1.0 / theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
+        if rope_type == "llama3":
+            inv_freq = llama3_rope_scaling(inv_freq, rope)
         freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
         self.register_buffer("cos", freqs.cos().float(), persistent=False)
         self.register_buffer("sin", freqs.sin().float(), persistent=False)
@@ -1291,14 +1372,17 @@ def load_model(name,
                max_position, 
                tp_rank = 0, 
                tp_size = 1, 
-               expert_parallel=False
+               expert_parallel=False,
+               quantize=None,
+               gguf=None
 ):
     """
-    Helper method to load weights into the model (this ranks shard of them)
+    Helper method to load weights into the model (this ranks shard of them). With gguf the
+    weights come from that llama.cpp file, and name only supplies config.json and the tokenizer
     """
 
     path = name if os.path.isdir(name) else snapshot_download(
-        name, allow_patterns=["*.json", "tokenizer*", "*.txt", "*.safetensors"]
+        name, allow_patterns=["*.json", "tokenizer*", "*.txt"] + ([] if gguf else ["*.safetensors"])
     )
 
     cfg = AutoConfig.from_pretrained(path)
@@ -1306,6 +1390,21 @@ def load_model(name,
 
     if tp_size > 1:
         cfg = shard_config(cfg, tp_size, tp_rank, expert_parallel)
+    cfg.quant = quantize          # read by SparseMoE and make_linear
+
+    qcfg = getattr(cfg, "quantization_config", None) or {}
+    method = qcfg.get("quant_method")
+    assert method in (None, *PREQUANTIZED), f"{method} checkpoints aren't supported (these are: {PREQUANTIZED})"
+    if method:
+        assert quantize, f"a {method} checkpoint loads into the quantized layers (Config sets quantize for it)"
+    if method == "fp8":
+        assert qcfg.get("fmt", "e4m3") == "e4m3" and qcfg.get("weight_block_size") == [tq.FP8_BLOCK] * 2, \
+            f"only e4m3 FP8 in blocks of {tq.FP8_BLOCK} x {tq.FP8_BLOCK} is supported, this one is {qcfg}"
+    elif method in ("awq", "gptq"):
+        assert qcfg.get("bits") == 4, f"only 4-bit {method} is supported, this one is {qcfg}"
+        assert method != "awq" or qcfg.get("version", "gemm") == "gemm", f"only AWQ's gemm packing is supported: {qcfg}"
+        assert method != "gptq" or qcfg.get("checkpoint_format", "gptq") == "gptq", f"only GPTQ's v1 format is supported: {qcfg}"
+    parts_of = tq.HF_QUANT_PARTS.get(method, ())
 
     # load model in our wanted dtype
     torch.set_default_dtype(dtype)
@@ -1317,23 +1416,47 @@ def load_model(name,
     params = dict(model.named_parameters())
     loaded, unused = set(), []
 
+    # tq needs Triton, so only touch it when quantizing (isinstance against () is always False)
+    qlinear = tq.QLinear if quantize else ()
+    qweights = (tq.Q8Weight, tq.Q4KWeight) if quantize else ()
+
     def assign(path, attr, src, rows=None):
         # path: lm_head
         # attr: weight
-        # src: tensor to copy in
-        # rows: what row indexed to copy into   
+        # src: tensor to copy in (or a tq.Q8Weight / Q4KWeight)
+        # rows: what row indexed to copy into
 
         # search for a key like "lm_head"
         module = model.get_submodule(path)
+        quantized = isinstance(src, qweights)
+
+        # a QLinear keeps quantized weights as they are, and quantizes bf16 to Q8_0 on the way in
+        if isinstance(module, qlinear) and attr == "weight":
+            w = src if quantized else tq.Q8Weight(*tq.quantize_q8_0(src))
+            start = rows.start if rows is not None else 0
+            module.set_rows(start, start + w.shape[0], w)
+            return
 
         # what are the assigned rows
         r = rows if rows is not None else slice(None)
 
-        # basically lm_head.weight[rows] = src inplace
-        getattr(module, attr)[r].copy_(src)
+        # basically lm_head.weight[rows] = src inplace (a quantized weight into a plain layer, like
+        # the embedding table of a GGUF, is dequantized on the way in)
+        # (straight into the layer's dtype: bf16, or fp16 on a GPU without bf16)
+        target = getattr(module, attr)
+        target[r].copy_(src.dequantize(target.dtype) if quantized else src)
 
         # remember it was filled, so we can check nothing was missed at the end
         loaded.add(f"{path}.{attr}")
+
+    def has_target(name_):
+        # does the model have this tensor? A QLinear's weight isn't an nn.Parameter
+        path, _, attr = name_.rpartition(".")
+        try:
+            module = model.get_submodule(path)
+        except AttributeError:
+            return False
+        return getattr(module, attr, None) is not None or (isinstance(module, qlinear) and attr == "weight")
 
     def load_tensor(fh, key):
         # one checkpoint tensor (this GPU's slice of it) into the model
@@ -1357,28 +1480,22 @@ def load_model(name,
             assign(f"{m[1]}.{fused}", m[3], load_shard(fh, key, tp_rank, tp_size),
                    rows=slice(start, start + sizes[part]))
 
-        ### lm_head under tensor parallel: this GPU's rows of the vocabulary. The last ###
-        ### GPU's slice can be short; its spare rows stay zero, and Model.logits ###
-        ### drops their scores ###
-        elif name_ == "lm_head.weight" and tp_size > 1 and not model.tie:
-            sl = fh.get_slice(key)
-            n = model.lm_head.out_features
-            lo, hi = tp_rank * n, min((tp_rank + 1) * n, sl.get_shape()[0])
-            model.lm_head.weight.zero_()
-            assign("lm_head", "weight", sl[lo:hi], rows=slice(0, hi - lo))
-
-        ### Embeddings can also be split up
+        ### lm_head and the embedding table under tensor parallel: this GPU's rows of the ###
+        ### vocabulary. The last GPU's slice can be short; its spare rows stay zero, and ###
+        ### Model.logits drops their scores ###
         elif tp_size > 1 and (name_ == "embed_tokens.weight" or (name_ == "lm_head.weight" and not model.tie)):
             module = name_.removesuffix(".weight")
-            weight = model.get_submodule(module).weight
             sl = fh.get_slice(key)
-            n = weight.shape[0]
+            n = model.embed_tokens.num_embeddings       # lm_head has the same number of rows
             lo, hi = tp_rank * n, min((tp_rank + 1) * n, sl.get_shape()[0])
-            weight.zero_()
+
+            # a quantized lm_head has no weight to zero: QLinear leaves rows it wasn't given at zero
+            for p in model.get_submodule(module).parameters():
+                p.zero_()
             assign(module, "weight", sl[lo:hi], rows=slice(0, hi - lo))
 
         # everything else: a parameter with the same name (norms, embedding, o_proj, ...)
-        elif name_ in params:
+        elif has_target(name_):
             path, _, attr = name_.rpartition(".")
             assign(path, attr, load_shard(fh, key, tp_rank, tp_size))
 
@@ -1386,11 +1503,59 @@ def load_model(name,
         else:
             unused.append(key)
 
+    pending = {}        # quantized layers waiting for the rest of their parts: {layer: {part: tensor}}
+
+    def is_part(fh, key):
+        # one of a quantized layer's tensors? FP8's weight has a plain name, so that one goes by dtype
+        part = key.rpartition(".")[2]
+        return part in parts_of and (part != "weight" or fh.get_slice(key).get_dtype() == "F8_E4M3")
+
+    def load_part(fh, key):
+        """
+        A quantized layer's parts (X.qweight, X.scales, ...) are separate checkpoint tensors, not always
+        in the same file. Hold them until the last one arrives, then decode them into one weight and
+        load that as the X.weight it stands for
+        """
+        layer, _, part = key.rpartition(".")
+        parts = pending.setdefault(layer, {})
+        parts[part] = fh.get_tensor(key)
+        if len(parts) < len(parts_of):
+            return
+        del pending[layer]
+        w = tq.HF_QUANT_DECODERS[method](*(parts[p] for p in parts_of))
+        name = layer + ".weight"
+
+        # experts too: SparseMoE keeps them in their own format (GPTQ / AWQ at 4 bits; FP8 as Q8_0)
+        load_tensor(tq.TensorFile({name: w}), name)
+
     with torch.no_grad():
-        for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
-            with safe_open(f, "pt", device=f"cuda:{torch.cuda.current_device()}") as fh:
-                for key in fh.keys():
-                    load_tensor(fh, key)
+        if gguf:
+            ### GGUF: dense tensors through the same path as safetensors; experts in their own format ###
+            for key, kind, tensors in tq.read_gguf(gguf):
+                if kind == "dense":
+                    load_tensor(tq.TensorFile({key: tensors}), key)
+                    continue
+                layer, proj = int(key.split(".")[2]), key.rsplit(".", 1)[1]
+                moe = model.layers[layer].mlp
+                # tensors: all of this layer's experts stacked [E, N, K], indexed expert by expert
+                for e in range(tensors.shape[0]):
+                    moe.load_expert_weight(e, proj, tensors[e], tp_rank, tp_size)
+                loaded.add(f"layers.{layer}.mlp.{'w2' if proj == 'down_proj' else 'w13'}")
+        else:
+            for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+                with safe_open(f, "pt", device=f"cuda:{torch.cuda.current_device()}") as fh:
+                    for key in fh.keys():
+                        (load_part if is_part(fh, key) else load_tensor)(fh, key)
+            assert not pending, f"quantized layers missing some of their {parts_of}: {list(pending)[:3]}"
+
+    ### quantized layers hold their weights outside nn.Parameters: check those got every row ###
+    ### (the last GPU's vocabulary slice may be short, its padding rows are never filled) ###
+    for path, mod in model.named_modules():
+        if isinstance(mod, qlinear):
+            mod.merge_segments()
+        if isinstance(mod, qlinear) and not (path == "lm_head" and mod.segments):
+            assert mod.rows_filled() == mod.out_features, \
+                f"{path}: the checkpoint filled {mod.rows_filled()} of {mod.out_features} rows"
 
     ### a weight the checkpoint never filled would silently stay random, so fail loudly ###
     ### (usually a new architecture whose names don't match ours) ###
@@ -1618,7 +1783,7 @@ class ModelRunner:
 
         t = time.time()
         self.model = load_model(
-            cfg.model, cfg.dtype, cfg.max_model_len, TP_RANK, TP_SIZE, cfg.expert_parallel
+            cfg.model, cfg.dtype, cfg.max_model_len, TP_RANK, TP_SIZE, cfg.expert_parallel, cfg.quantize, cfg.gguf
         )
         if TP_RANK == 0:
             print(f"[tinyserve] model weights: {torch.cuda.memory_allocated() / 2**30:.2f} GiB"
@@ -1697,16 +1862,29 @@ class ModelRunner:
         traffic for seconds) or inside a CUDA graph capture (where the graph
         would record the benchmark runs)
         """
-        ### if we are using triton kernels ###
         if self.cfg.use_triton_kernels:
-            # MoE first, on random routing (every layer has the same shapes, one is enough)
+            # MoE First
             if self.moe:
-                tk.autotune_fused_moe(self.moe[0].w13, self.moe[0].w2, self.moe[0].top_k,
-                                      self.cfg.max_num_batched_tokens)
+                moe = self.moe[0]
+                w13, w2 = moe.expert_weights()
+                if moe.quant:
+                    tq.autotune_fused_moe(w13, w2, moe.top_k, self.cfg.max_num_batched_tokens, dtype=self.cfg.dtype,
+                                          num_experts=moe.E)
+                else:
+                    tk.autotune_fused_moe(w13, w2, moe.top_k, self.cfg.max_num_batched_tokens, dtype=self.cfg.dtype,
+                                          num_experts=moe.E)
 
-            # run the worst case scenario to trigger autotuning 
+            # run the worst case scenario to trigger autotuning
             n = self.cfg.max_num_batched_tokens
-            self.model(self.input_ids[:n], self.positions[:n])
+            h = self.model(self.input_ids[:n], self.positions[:n])
+
+            # the lm_head runs outisde the CUDA Graph as only the forward step is graph captured to return the hidden
+            # states. Normally this is fine, this is a simple GEMM, but if we are doing quantized weights, we need to
+            # autotune that quantized gemm as well!
+            if self.cfg.quantize:
+                top = tq._linear_m_class(self.cfg.max_num_seqs)
+                for m in [1] + [c for c in (16, 32, 64, 128, 256) if c <= top]:
+                    self.model.logits(h[:min(m, n)])
 
         ### if we are using attention backend 
         if self.cfg.attention_backend == "triton":
@@ -1752,6 +1930,9 @@ class ModelRunner:
         # drop the tensor, peak already recorded
         del h
 
+        # give back the memory PyTorch holds but isnt using
+        torch.cuda.empty_cache()
+
         # total = whole GPU
         # free = unused right now
         # reserved = PyTorch caching allocator arena
@@ -1761,11 +1942,14 @@ class ModelRunner:
         reserved = torch.cuda.memory_reserved()
         untracked = max(0, total - free - reserved - self.used_by_others)
 
+        # Reserved but unused memory still left after empty_cache sits in segments that also hold live tensors
+        holes = reserved - torch.cuda.memory_allocated()
+
         # Our share of the card, minus what we already use
-        budget = total * self.cfg.gpu_memory_utilization - untracked - peak
+        budget = total * self.cfg.gpu_memory_utilization - untracked - peak - holes
 
         # Never allocate more than is actually free though
-        budget = min(budget, free + reserved - peak)
+        budget = min(budget, free + reserved - peak - holes)
 
         # Bytes for one page id across every layer:
         #   2 (K and V) * L * tokens/page * Hkv * D * 2 bytes (fp16/bf16)
@@ -3123,6 +3307,12 @@ def main():
                     help="split the model across this many GPUs")
     ap.add_argument("--expert-parallel", "-ep", action="store_true",
                     help="MoE models with -tp > 1: give each GPU whole experts instead of a slice of every expert")
+    ap.add_argument("--quantize", choices=["q8_0"], default=None,
+                    help="store every linear layer's weights (attention, MLP or experts, lm_head) as int8 + a "
+                         "scale per 32 (llama.cpp's Q8_0), quantized from the bf16 checkpoint as it loads")
+    ap.add_argument("--gguf", default=None,
+                    help="load the weights from this llama.cpp .gguf file (Q8_0, Q6_K, Q5_K_M or Q4_K_M); "
+                         "--model must be the original Hugging Face model, for its config and tokenizer")
     ap.add_argument("--log-stats-interval", type=float, default=10.0,
                     help="serve: print throughput / queue / KV cache stats every this many seconds (0 = off)")
     ap.add_argument("--seed", type=int, default=0)
@@ -3139,7 +3329,10 @@ def main():
                  enable_prefix_caching=not a.no_prefix_caching,
                  tensor_parallel_size=a.tensor_parallel_size,
                  expert_parallel=a.expert_parallel,
-                 p2p_all_reduce=not a.no_p2p_all_reduce)
+                 p2p_all_reduce=not a.no_p2p_all_reduce,
+                 quantize=a.quantize, 
+                 gguf=a.gguf)
+    
     engine = Engine(cfg)
     if a.command == "generate":
         out = engine.generate([a.prompt], SamplingParams(temperature=a.temperature,
