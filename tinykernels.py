@@ -324,8 +324,10 @@ def _attn_kv_tile(
     scale_log2,     # softmax scale * log2(e)
     offs_n,         # [BLOCK_N] 0 .. BLOCK_N-1
     offs_d,         # [D]       0 .. D-1
+    window,         # sliding window, a query at p sees keys (p - window, p], only used if HAS_WINDOW
     PAGE: tl.constexpr, # tokens per page
-    MASKED: tl.constexpr # if we are doing diagonal or prediagonal
+    MASKED: tl.constexpr, # if we are doing diagonal or prediagonal,
+    HAS_WINDOW: tl.constexpr = False
 ):
     """
     Core FlashAttention Algorithm wiuth Paging, whcih is just a gather from
@@ -391,17 +393,31 @@ def _attn_kv_tile(
         ### Mask out any positions that are
         ###     1) invalid positions (kv_mask)
         ###     2) non causal after the diagonal
-        s = tl.where((kv_pos[None, :] <= q_pos[:, None]) & kv_mask[None, :], s, float("-inf"))
+        ###     3) sliding window, any key older than the query's window
+        visible = (kv_pos[None, :] <= q_pos[:, None]) & kv_mask[None, :] 
+        if HAS_WINDOW:
+            visible = visible & (kv_pos[None, :] > q_pos[:, None] - window)
+        s = tl.where(visible, s, float("-inf"))
 
     ### ONLINE SOFTMAX: the same recurrence as the original ###
     ### new running max: the larger of the old one and this slice's row max ###
     m_new = tl.maximum(m_i, tl.max(s, 1))
 
+    ### Exception for fully-masked chunks (common with sliding windows + multi-query tiles).
+    ### If this entire KV slice is invisible to a row, m_new stays -inf. We must keep
+    ### returning that -inf so the next slice continues from the same empty state
+    ### (as if this slice never existed). However, using -inf directly in the exp2
+    ### would produce NaNs, so we temporarily substitute 0 for the local p / alpha
+    ### calculations only. The true m_new (-inf) is still returned.
+    m_shift = m_new
+    if HAS_WINDOW:
+        m_shift = tl.where(m_new == float("-inf"), 0.0, m_new)
+
     ### this slice's probabilities, relative to the new max ###
-    p = tl.math.exp2(s - m_new[:, None])
+    p = tl.math.exp2(s - m_shift[:, None])
 
     ### how much to shrink what was accumulated under the old max: 2^(old - new) ###
-    alpha = tl.math.exp2(m_i - m_new)
+    alpha = tl.math.exp2(m_i - m_shift)
 
     ### rescale the old denominator, add this slice's row sums ###
     l_i = l_i * alpha + tl.sum(p, 1)
@@ -453,6 +469,7 @@ def _paged_attn_kernel(
     l_tok_stride,
     l_head_stride,
     scale_log2,     # softmax scale * log2(e), for exp2
+    window,         # what is the window size
     PAGE: tl.constexpr,         # tokens per page
     GROUP: tl.constexpr,        # query heads per KV head (H // Hkv)
     D: tl.constexpr,            # head dim
@@ -460,6 +477,7 @@ def _paged_attn_kernel(
     BLOCK_N: tl.constexpr,      # keys per inner-loop slice
     NUM_SPLITS: tl.constexpr,   # split-KV: how many programs share one tile's context
     IS_DECODE: tl.constexpr,    # this launch takes the requests with q_len == 1, else q_len > 1
+    HAS_WINDOW: tl.constexpr    # are we using sliding window attention?
 ):
     """
     Launch up to two kernels to cover one batch, each handling its own kind of request:
@@ -716,14 +734,33 @@ def _paged_attn_kernel(
     ### so the exlusive endpoint is p+1
     kv_end = kv_len - q_len + max_q + 1 # [start: p+1] doesnt include right index (exlusive)
 
+    ### First key index that any query in this tile can attend to.
+    ###
+    ### Full attention: always 0, we start at the beginning
+    ### Sliding window: determined by the earliest query in the tile.
+    ### A query at position p sees keys in (p - window, p], the first
+    ### valid key is p - window + 1. Later queries in the tile have later
+    ### windows, so the leftmost key anyone needs is fixed by the earliest
+    ### query. We then round that index down to a BLOCK_N boundary for
+    ### aligned loads. Everything before kv_start is outside every window
+    ### and is never loaded.
+    ###
+    ### Example: window=4, decode at position 11, BLOCK_N=4
+    ###   visible keys = (7, 11] = 8,9,10,11
+    ###   kv_start     = max(11 - 4 + 1, 0) // 4 * 4 = 8
+    kv_start = 0
+    if HAS_WINDOW:
+        first_pos = kv_len - q_len + tile * BLOCK_Q
+        kv_start = (tl.maximum(first_pos - window + 1, 0) // BLOCK_N) * BLOCK_N
+
     ### Split the KV context across NUM_SPLITS programs to expose more parallelism
     ### when there are too few (request, head) programs to saturate the GPU.
     ### Round each split's chunk size up to a multiple of BLOCK_N. During prefill
     ### NUM_SPLITS = 1, so we are just rounding up to the nearest BLOCK_N
-    chunk = tl.cdiv(tl.cdiv(kv_end, NUM_SPLITS), BLOCK_N) * BLOCK_N
+    chunk = tl.cdiv(tl.cdiv(kv_end - kv_start, NUM_SPLITS), BLOCK_N) * BLOCK_N
 
     ### compute this splits starting position
-    kv_lo = split * chunk
+    kv_lo = kv_start + split * chunk
 
     ### compute the exclusive end position, clamped to kv_end so we never process beyond
     kv_hi = tl.minimum(kv_lo + chunk, kv_end)
@@ -763,19 +800,40 @@ def _paged_attn_kernel(
     ### Clamp the boundary to this split's [kv_lo, kv_hi] range.
     mid = tl.maximum(kv_lo, tl.minimum(kv_hi, (all_visible // BLOCK_N) * BLOCK_N))
 
-    ### pass 1: [kv_lo, mid), every row sees every key, no masks at all ###
-    for start in range(kv_lo, mid, BLOCK_N):
+    ### Sliding window, the mirror image of the diagonal at the far end. The last query in the
+    ### tile (position kv_end - 1) sees only keys from kv_end - window, so tiles before that,
+    ### rounded to BLOCK_N, are out of some row's windows and need the window mask. 
+    ###   [kv_lo, unmasked_lo)   pass 0: window mask (+ causal + bounds, all in the masked path)
+    ###   [unmasked_lo, mid)     pass 1: every row sees every key
+    ###   [mid, kv_hi)           pass 2: the diagonal and the ragged end
+    unmasked_lo = kv_lo
+    if HAS_WINDOW:
+        all_in_window = tl.cdiv(tl.maximum(kv_end - window, 0), BLOCK_N) * BLOCK_N
+        unmasked_lo = tl.maximum(kv_lo, tl.minimum(mid, all_in_window))
+
+        ### pass 0: [kv_lo, unmasked_lo), keys some rows' windows have already passed ###
+        ### this means its visisble to some of the queries but not others, thus we need to mask ###
+        for start in range(kv_lo, unmasked_lo, BLOCK_N):
+            acc, m_i, l_i = _attn_kv_tile(acc, m_i, l_i, q, q_pos, start,
+                                          k_cache_ptr, v_cache_ptr, bt_row_ptr,
+                                          kc_page_stride, kc_tok_stride, kv_head_off, kv_hi, scale_log2,
+                                          offs_n, offs_d, window, PAGE, MASKED=True, HAS_WINDOW=True)
+
+    ### pass 1: [unmasked_lo, mid), every row sees every key, no masks at all ###
+    for start in range(unmasked_lo, mid, BLOCK_N):
         acc, m_i, l_i = _attn_kv_tile(acc, m_i, l_i, q, q_pos, start,
                                       k_cache_ptr, v_cache_ptr, bt_row_ptr,
                                       kc_page_stride, kc_tok_stride, kv_head_off, kv_hi, scale_log2,
-                                      offs_n, offs_d, PAGE, MASKED=False)
-        
+                                      offs_n, offs_d, window, PAGE, MASKED=False)
+
     ### pass 2: [mid, kv_hi), the diagonal and the ragged end, causal + bounds masks ###
+    ### (+ the window mask: with a window shorter than a tile, the diagonal tiles can hold
+    ### keys that are already out of the window too) ###
     for start in range(mid, kv_hi, BLOCK_N):
         acc, m_i, l_i = _attn_kv_tile(acc, m_i, l_i, q, q_pos, start,
                                       k_cache_ptr, v_cache_ptr, bt_row_ptr,
                                       kc_page_stride, kc_tok_stride, kv_head_off, kv_hi, scale_log2,
-                                      offs_n, offs_d, PAGE, MASKED=True)
+                                      offs_n, offs_d, window, PAGE, MASKED=True, HAS_WINDOW=HAS_WINDOW)
 
     ### Normalise: divide by the softmax sum. Any empty rows here due to ragged batching
     ### remains 0, so we just replace 0 with 1 before dividing
@@ -853,9 +911,9 @@ def _combine_splits_kernel(
     tl.store(out_ptr + t.to(tl.int64) * o_tok_stride + h * o_head_stride + d, out.to(out_ptr.dtype.element_ty))
 
 _paged_attn_prefill = triton.autotune(
-    configs=_PREFILL_CONFIGS, key=["GROUP", "D", "PAGE"])(_paged_attn_kernel)
+    configs=_PREFILL_CONFIGS, key=["GROUP", "D", "PAGE", "HAS_WINDOW"])(_paged_attn_kernel)
 _paged_attn_decode = triton.autotune(
-    configs=_DECODE_CONFIGS, key=["GROUP", "D", "PAGE", "NUM_SPLITS", "BLOCK_M"])(_paged_attn_kernel)
+    configs=_DECODE_CONFIGS, key=["GROUP", "D", "PAGE", "NUM_SPLITS", "BLOCK_M", "HAS_WINDOW"])(_paged_attn_kernel)
 
 @functools.lru_cache
 def _num_sms(device_index: int) -> int:
@@ -888,7 +946,7 @@ def _num_splits(programs: int, max_seq_len: int, device_index: int) -> int:
     splits = min(want, max(1, max_seq_len // 256), 16)
     return 1 if splits <= 1 else triton.next_power_of_2(splits)
 
-def paged_attention(q, k_cache, v_cache, meta, scale, num_splits: int | None = None):
+def paged_attention(q, k_cache, v_cache, meta, scale, num_splits: int | None = None, window: int | None = None):
     """
     Drop-in for serve.py's attention backends
     
@@ -896,6 +954,8 @@ def paged_attention(q, k_cache, v_cache, meta, scale, num_splits: int | None = N
     k/v_cache:  [num_pages, page, Hkv, D]  paged pool
     meta:       serve.AttnMetadata (query_start_loc, cu_seqlens_k, block_table,
                 num_seqs, max_query_len, max_seq_len) 
+    window:     sliding window attention: a query at position p sees only keys (p - window, p].
+                None: full causal attention 
 
     We do this with two launches, each taking its own kind of request (the kernel
     checks q_len on the GPU). The decode one takes requests with one new token (small
@@ -925,13 +985,21 @@ def paged_attention(q, k_cache, v_cache, meta, scale, num_splits: int | None = N
     out = torch.empty_like(q)
 
     # first launch is only responsible for queries that are decoding
-    _launch_attention(q, k_cache, v_cache, out, meta, scale, True, num_splits)
+    _launch_attention(q, k_cache, v_cache, out, meta, scale, True, num_splits, window)
     if meta.max_query_len > 1:
         # second launch is only responsible for prefilling
-        _launch_attention(q, k_cache, v_cache, out, meta, scale, False, None)
+        _launch_attention(q, k_cache, v_cache, out, meta, scale, False, None, window)
     return out
 
-def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_splits: int | None):
+def _launch_attention(q, 
+                      k_cache, 
+                      v_cache, 
+                      out, 
+                      meta, 
+                      scale, 
+                      decode: bool, 
+                      num_splits: int | None,
+                      window: int | None = None):
     """
     One launch over the whole batch. decode: the decode config with split-KV, taking
     the requests with one new token, else the prefill config, taking the others
@@ -958,7 +1026,8 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
         splits = num_splits
     else:
         ### How many splits for KV cache if decoding, otherwise just 1
-        splits = _num_splits(B * Hkv, meta.max_seq_len, q.device.index) if decode else 1
+        ctx_len = meta.max_seq_len if window is None else min(meta.max_seq_len, window)
+        splits = _num_splits(B * Hkv, ctx_len, q.device.index) if decode else 1
 
     ### outputs. In the original flash attention, we had to allocate a buffer for log-sum-exp
     ### as we needed to quickly recompute the softmax in the backward pass. We have no backward 
@@ -972,6 +1041,7 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
     else:
         part = lse = out  # unused
 
+    ### the arguments both launches share (strides in elements, like the original) ###
     ### the arguments both launches share (strides in elements, like the original) ###
     args = (
         q, 
@@ -991,6 +1061,7 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
         part.stride(0), part.stride(1), part.stride(2) if splits > 1 else 0,
         lse.stride(0), lse.stride(1),
         scale * 1.4426950408889634,  # log2(e)
+        window or 0,                 # read only when HAS_WINDOW
     )
 
     if decode:
@@ -1004,6 +1075,7 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
             BLOCK_M=decode_block_m,
             NUM_SPLITS=splits,
             IS_DECODE=True,
+            HAS_WINDOW=window is not None,
         )
     else:
         ### flattened over q-blocks of BLOCK_Q = BLOCK_M // GROUP tokens: T // BLOCK_Q + B ###
@@ -1015,6 +1087,7 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
             D=D,
             NUM_SPLITS=1,
             IS_DECODE=False,
+            HAS_WINDOW=window is not None,
         )
 
     if splits > 1:
@@ -1028,7 +1101,8 @@ def _launch_attention(q, k_cache, v_cache, out, meta, scale, decode: bool, num_s
         )
 
 @torch.inference_mode()
-def autotune_prefill_attention(H: int, Hkv: int, D: int, page: int, dtype, num_tokens: int):
+def autotune_prefill_attention(H: int, Hkv: int, D: int, page: int, dtype, num_tokens: int,
+                               window: int | None = None):
     """
     Run one synthetic prefill so the autotuner picks a prefill config now
     """
@@ -1042,11 +1116,12 @@ def autotune_prefill_attention(H: int, Hkv: int, D: int, page: int, dtype, num_t
         query_start_loc=lens, cu_seqlens_k=lens,
         block_table=torch.arange(1, n_pages + 1, dtype=torch.int32, device=dev)[None],
         num_seqs=1, max_query_len=num_tokens, max_seq_len=num_tokens)
-    paged_attention(q, k_cache, v_cache, meta, D ** -0.5)
+    paged_attention(q, k_cache, v_cache, meta, D ** -0.5, window=window)
     return _paged_attn_prefill.best_config
 
 @torch.inference_mode()
-def autotune_decode_attention(H: int, Hkv: int, D: int, page: int, dtype, max_seq_len: int):
+def autotune_decode_attention(H: int, Hkv: int, D: int, page: int, dtype, max_seq_len: int,
+                              window: int | None = None):
     """
     Run one synthetic decode so the autotuner picks a prefill config now
     """
@@ -1065,7 +1140,7 @@ def autotune_decode_attention(H: int, Hkv: int, D: int, page: int, dtype, max_se
     
     ### every power of 2 _num_splits can return, forced, so each NUM_SPLITS key is tuned ###
     for splits in (1, 2, 4, 8, 16):
-        paged_attention(q, k_cache, v_cache, meta, D ** -0.5, num_splits=splits)
+        paged_attention(q, k_cache, v_cache, meta, D ** -0.5, num_splits=splits, window=window)
 
 def moe_align_block_size(topk_ids: torch.Tensor, block_m: int, num_experts: int):
     """
@@ -1764,19 +1839,21 @@ def _moe_gemm(a, w, c, topk_weights, sorted_ids, expert_ids, num_post_padded,
         BLOCK_M=block_m, GROUP_M=8, TOP_K=top_k, MUL_ROUTED_WEIGHT=mul_weight,
     )
 
-def fused_moe(x, w13, w2, topk_weights, topk_ids, sum_topk=True):
+def fused_moe(x, w13, w2, topk_weights, topk_ids, sum_topk=True, num_experts=None):
 
     """
     x [T, H], w13 [E, 2I, H] (gate rows then up rows), w2 [E, H, I],
     topk_weights / topk_ids [T, top_k] (ids local to this GPU, -1 = another GPU's).
     Returns sum_k weight_k * expert_k(x) as [T, H], same as serve.moe_reference.
+
+    we pass in num experts as in expert parallel, the experts are divided among gpuss
     """
     T, H = x.shape
     E, two_i, _ = w13.shape
     top_k = topk_ids.shape[1]
 
     ### decode: few rows per expert, so a tall tile would be mostly padding ###
-    block_m = 16 if T * top_k <= 4 * E else 64
+    block_m = 16 if T * top_k <= 4 * (num_experts or E) else 64
     sorted_ids, expert_ids, num_post_padded = moe_align_block_size_triton(topk_ids, block_m, E)
     topk_weights = topk_weights.to(torch.float32).flatten()
 
@@ -1796,19 +1873,14 @@ def fused_moe(x, w13, w2, topk_weights, topk_ids, sum_topk=True):
     return out.view(T, top_k, H).sum(1) if sum_topk else out
 
 @torch.inference_mode()
-def autotune_fused_moe(w13: torch.Tensor, w2: torch.Tensor, top_k: int, max_num_tokens: int):
-    """
-    Tune both GEMMs for both tile heights (BLOCK_M 16 for decode, 64 for prefill)
-    with random routing on the real expert weights. The profiling forward routes
-    every token to the same few experts (its inputs are zeros), which would tune
-    for the wrong problem, and on an expert-parallel GPU would hit no local expert.
-    """
+def autotune_fused_moe(w13: torch.Tensor, w2: torch.Tensor, top_k: int, max_num_tokens: int,
+                       dtype: torch.dtype | None = None, num_experts: int | None = None):
     E, H = w13.shape[0], w13.shape[2]
     for T in (1, max_num_tokens):
-        x = torch.randn(T, H, device=w13.device, dtype=w13.dtype)
+        x = torch.randn(T, H, device=w13.device, dtype=dtype or w13.dtype)
         ids = torch.randint(0, E, (T, top_k), device=w13.device)
         weights = torch.rand(T, top_k, device=w13.device)
-        fused_moe(x, w13, w2, weights, ids)
+        fused_moe(x, w13, w2, weights, ids, num_experts=num_experts)
 
 @triton.jit(do_not_specialize=["seed"])
 def _sample_topk_kernel(
