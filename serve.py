@@ -10,21 +10,17 @@ Current support for Llama class models like Llama3, Qwen2/3 and Qwen3MoE
 import argparse
 import asyncio
 import atexit
-import copy
 import datetime
 import faulthandler
-import glob
 import json
 import math
 import os
 import queue
-import re
 import signal
 import socket
 import threading
 import time
 import uuid
-from collections import OrderedDict, deque
 from dataclasses import dataclass
 import traceback
 import warnings
@@ -36,9 +32,6 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 import torch.nn as nn
 
-from huggingface_hub import snapshot_download
-from safetensors import safe_open
-from transformers import AutoConfig
 from transformers import AutoTokenizer, GenerationConfig
 
 from fastapi import Request as HTTPRequest
@@ -59,29 +52,13 @@ try:
 except Exception:
     TRITON_KERNELS_AVAILABLE = False
 
-### GLOBAL VARIABLES ###
-ATTN_FN = None           # the attention backend: ATTENTION_BACKENDS[cfg.attention_backend]
-TRITON_KERNELS = True   # layers call the fused kernels in tinykernels.py instead of torch ops
-ATTN_META = None         # AttnMetadata for this step, None during the memory profiling run
-TP_RANK, TP_SIZE = 0, 1  # By default we use rank 0 with 1 worker.
-TP_CPU_GROUP = None      # gloo (CPU) group used to broadcast python objects each step
-TP_P2P = None            # tc.P2PAllReduce when cfg.p2p_all_reduce, else tp_all_reduce uses NCCL
-TP_WORKERS: list = []    # rank 0 only: the worker processes, so /health can notice one dying
-COLUMN_PARALLEL = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")
-ROW_PARALLEL = ("o_proj", "down_proj")
-SUPPORTED_MODELS = ("llama", "qwen2", "qwen3", "qwen3_moe")  # config.json model_type values Model can load
-EXPERT_KEY = re.compile(r"layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight")
-FUSED_KEY = re.compile(r"(layers\.\d+\.(?:self_attn|mlp))\.(q_proj|k_proj|v_proj|gate_proj|up_proj)\.(weight|bias)")
-FUSED_PARTS = {"q_proj": ("qkv_proj", 0), "k_proj": ("qkv_proj", 1), "v_proj": ("qkv_proj", 2),
-               "gate_proj": ("gate_up_proj", 0), "up_proj": ("gate_up_proj", 1)}
-PREQUANTIZED = ("fp8", "awq", "gptq") # the checkpoint formats load_model reads
+from models import context as ctx
+from models.layers import SparseMoE
+from models.loader import PREQUANTIZED, checkpoint_quant_method, load_model
+from tinysched import KVCacheManager, Request, ScheduledRequest, Scheduler
 
-def checkpoint_quant_method(model: str) -> str | None:
-    """
-    How a Hugging Face checkpoint's weights are stored, from its config.json: None for plain
-    floats, otherwise quantization_config.quant_method ("fp8", "gptq", "awq", ...)
-    """
-    return (getattr(AutoConfig.from_pretrained(model), "quantization_config", None) or {}).get("quant_method")
+TP_CPU_GROUP = None      # gloo (CPU) group used to broadcast python objects each step
+TP_WORKERS: list = []    # rank 0 only: the worker processes, so /health can notice one dying
 
 @dataclass
 class Config:
@@ -156,494 +133,6 @@ class SamplingParams:
     forced_token_ids: list[int] | None = None # teacher forcing to compare log probs
     return_logprobs: bool = False
 
-class Request:
-
-    def __init__(self, 
-                 request_id: str, 
-                 prompt_ids: list[int], 
-                 params: SamplingParams):
-
-        self.request_id = request_id
-        self.prompt_len = len(prompt_ids)
-
-        # prompt + generated so far
-        self.token_ids = list(prompt_ids) 
-        self.params = params
-
-        # how many of those tokens already have K/V written
-        self.num_computed_tokens = 0
-
-        # async scheduling. We will run the scheduler for step n+1 while the GPU
-        # is running step n. This means the new token from step n hasnt arrived yet
-        # so we keep a placeholder. the pending_row tells us which row in that
-        # steps sampled tokens it is in
-        self.pending = 0
-        self.pending_row = -1
-
-        # this requests page table (what blocks contain the KV cache
-        # for this specific request?)
-        self.block_ids: list[int] = []
-
-
-        # One has per full block, for prefix reuse
-        self.block_hashes: list[int] = [] 
-        self.num_cached_tokens = 0 # prefix-cache hits at admission
-        self.logprobs: list[torch.Tensor] = []
-        self.finished = False
-        self.finish_reason: str | None = None
-
-        # some metadata about the request if it was preempted or chunk prefilled
-        self.was_preempted = False
-        self.was_chunked_prefill = False
-
-    @property
-    def num_tokens(self):
-        return len(self.token_ids)
-
-    @property
-    def output_ids(self):
-        # everything after the prompt is what was generated
-        return self.token_ids[self.prompt_len:]
-
-class KVCacheManager:
-
-    def __init__(self, 
-                 num_blocks: int, 
-                 block_size: int, 
-                 enable_caching: bool):
-
-        self.block_size = block_size
-        self.enable_caching = enable_caching
-        self.num_blocks = num_blocks
-
-        # therefore block 2 cannot be evicted while other requests are still using it
-        self.ref_cnt = [0] * num_blocks
-
-        # if a physical block contains a cached prefix, what prefxi does it represent
-        self.block_hash : list[int | None] = [None] * num_blocks
-
-        # This is effectively our LRU queue, it is a list of our unused blocks 
-        self.free : OrderedDict[int, None] = OrderedDict((i, None) for i in range(1, num_blocks))
-
-        # given this prefix hash, where is its kv data (hash -> physical block) ?
-        self.hash_to_block: dict[int, int] = {}
-
-    @property
-    def num_free(self):
-        return len(self.free)
-
-    def _update_hashes(self, req: Request):
-        """
-        We will grow req.block_hashes here so there is one hash per completed
-        block of token_ids. Effectively:
-
-        hash_i = hash( (hash_{i-1} or None, tokens[i*B : (i+1)*B]) )
-
-        Parent has is in the tuple so a block's identity commits the 
-        entire prefix, now just its own tokens
-        """
-
-        # how many items per block
-        bs = self.block_size
-
-        # assume our requested tokens are 
-        # [A B C D E F G H I]
-        # and our block size is 4
-        
-        # The request needs hashes for complete blocks:
-        # [A B C D]
-        # [E F G H]
-        # but not the final
-        # [I]
-        # as that block isnt full yet
-
-        # so if we have 9 tokens and blocks size of 4, we have 2 
-        # complete blocks and 1 incomplete. So we can log the hash
-        # for the two compelte ones
-        # (a placeholder token's value isn't known yet, so its block can't be hashed until it is)
-        while len(req.block_hashes) < (req.num_tokens - req.pending) // bs:
-
-            # initially i = 0 (we start empty) and len(req.block_hashes) = 0
-            i = len(req.block_hashes)
-
-            # if it wasnt empty (after first iteration) then the parent is the
-            # last block available for this specific request (-1)
-            # i = 0: parent = None
-            # i = 1: parent = hash(block 0)
-            # i = 2: parent = hash(block 1)
-            # which gives us the chain
-
-            # we hash the parent along with the tokens
-            # at i = 0 req.token_ids[0:4] is [A B C D], 
-            # at i = 1 req.token_ids[4:8] gives [E F G H]
-            # and our hashes become
-            # H0 = hash(None, [A B C D])
-            # H1 = hash(H0, [E F G H])
-
-            parent = req.block_hashes[-1] if req.block_hashes else None
-            req.block_hashes.append(hash((parent, tuple(req.token_ids[i * bs:(i + 1) * bs]))))
-    
-    def find_cached_prefix(self, req: Request):
-        """
-        This provides us the block ids of the longest cached prefix, 
-        telling us how much of this requests prefix have we already
-        computed?
-
-        This is done by:
-
-            1. refresh the hashes using the _update_hashes method
-            2. walk the hashes left to rigth, stopping at the first miss
-            3. cap at (num_tokens - 1) // B so atleast one token is 
-               always computed (we need its logits)
-        """
-        if not self.enable_caching:
-            return []
-
-        # generate the requests hashes
-        # suppose the request is [A B C D E F G H I J]
-        # H0 = hash(None, [A B C D])
-        # H1 = hash(H0,   [E F G H])
-        # and remember from an earlier request this would be the same thing!
-        # hash of the same input MUST give the same hash integer value 
-        # regardless of the request it came from
-        self._update_hashes(req)
-
-        # we have to always leave atleast one token to compute. Suppose
-        # num_tokens = 8 and block_size = 4, naively, 8 // 4 = 2 blocks. 
-        # but instead we will do (8 - 1) // 4 = 1. To generate the next
-        # token you need the logits at the last prompt position, which come
-        # from running that token through the whole model. It shidden states 
-        # passes through every layer and then the LM head, the KV cache only
-        # keeps the K,V vectors of teh past tokens to later tokens can attend 
-        # to them, it doesnt keep hidden states or logits. So if a requests
-        # entire prompt came from the cache, the scheduler later would have
-        # 0 tokens to run, nothing to feed the model, no logits, no first 
-        # output tokens, num_tokens - 1 caps the cache hit so atleast the last
-        # token is always run
-        max_blocks = (req.num_tokens - 1) // self.block_size
-
-        # Now we look up for matching hashes
-        hits = []
-
-        # suppose H0 -> block 17, H1 -> block 42, H2 -> missing
-        # then our hits are block 17 and 42
-        for h in req.block_hashes[:max_blocks]:
-            b = self.hash_to_block.get(h)
-
-            # cache hits have to be contiguous, we cant have 2 hits, a miss
-            # and then another hit, as the K,V values of the third hit
-            # are different when attended to the different miss
-            if b is None:
-                break
-
-            hits.append(b)
-
-        return hits
-
-    def allocate(self,
-                 req: Request, 
-                 num_new_tokens: int, 
-                 cached: list[int] = ()):
-        """
-        We need to ensure the page table covers the total
-
-            total = already_computed + |cached| * B + num_new_tokens
-            need  = ceil(total / B) - |req.block_ids| - |cached|
-
-        basically: how many NEW physical pages do I need to pull
-        off of the free list so this requests page table covers every 
-        token that will exist after this step?
-        """
-
-        # first we calculate the total tokens
-        # pretend we have  8 tokens already, 4 tokens in a cached prefix
-        # and we want 6 new tokens, that is a total of 18 tokens. We need
-        # ceil(18 / 4) = 5 blocks to fit that
-        total = (
-            req.num_computed_tokens 
-            + len(cached) * self.block_size
-            + num_new_tokens
-        )
-
-        # compute ceiling integer division
-        total_needed_blocks = -(-total // self.block_size)
-
-        # subtract out the number of blocks the request already has
-        # as well as the blocks we are about to reuse. need can be 
-        # 0 as in a previous step we may have allocated a whole block
-        # and this decode step is filling unused slots in it
-        need = total_needed_blocks - len(req.block_ids) - len(cached)
-
-        # cached hits with ref_cnt == 0 are still sitting on the free list
-        # attaching them removes them from free, so they look like
-        # they consume a free slot even though we arent actually grabbing
-        # a blank page
-        #   need: brand new pages we will add
-        #   reclaim: which hashed pages will you take off free
-        reclaim = sum(
-            1 for b in cached if self.ref_cnt[b] == 0
-        )
-
-        # if i need new blocks plus cached blocks that must be reclaimed from
-        # the free pool, do I have enough free capacity?
-        if need + reclaim > self.num_free:
-            return False # if false then nothing to do until space opens up
-
-        # claim cached blocks
-        for b in cached:
-            # suppose cached = [17, 42]
-            if self.ref_cnt[b] == 0:
-
-                # if block 17 was sitting on the free list
-                # free = [17, 23, 31, 44]
-                # we now just have free = [23, 31, 44]
-                # which means that this block is no longer cached or fre, 
-                # an active request owns it
-                del self.free[b]
-
-            # update the reference counter, if it was 0 we now have our new
-            # reference. If it wasnt 0, lets say 1 as somthing else was using
-            # it, now it would be 2, as 2 requests are using this block
-            self.ref_cnt[b] += 1
-
-            # the request now points at the cached physical block
-            req.block_ids.append(b)
-
-        # now we allocate new blocks we need
-        for _ in range(max(need, 0)):
-            b, _ = self.free.popitem(last=False) # take the first item
-
-            # we are evicting b, but it still may be in our mapping
-            # so we will delete it from there too (all the old metadata)
-            # if we dont , then the recycled block would claim some information
-            # is in there, when really that information has changed
-            if self.block_hash[b] is not None:
-                self.hash_to_block.pop(self.block_hash[b], None)
-                self.block_hash[b] = None
-
-            # give the block to the request
-            # for example blocks 16 now has ref_count = 1 and 
-            # is owned by the new request
-            self.ref_cnt[b] = 1
-            req.block_ids.append(b) 
-
-        self._register_full_blocks(req, total)
-        return True
-    
-    def _register_full_blocks(self, 
-                              req: Request, 
-                              num_tokens: int):
-        """
-        Did any of the blocks we just allocated become filled with known 
-        tokens? if yes then we add them to the prefix cache
-        """
-        if not self.enable_caching:
-            return 
-
-        # make sure all relevant block hashes exist
-        self._update_hashes(req)
-
-        # Loop over only complete full blocks
-        # only blocks whose token values are all known (no placeholder); a block skipped
-        # here gets registered on a later allocate, once its placeholder is filled in
-        for i in range(min(num_tokens, req.num_tokens - req.pending) // self.block_size):
-
-            # get the block and hash
-            b, h = req.block_ids[i], req.block_hashes[i]
-
-            # register the hash to the block
-            if self.block_hash[b] is None:
-                self.block_hash[b] = h
-                # we use set default as if the hash is already present
-                # for some reason, there is no need to overwrite it
-                self.hash_to_block.setdefault(h, b)
-
-    def free_request(self, req: Request):
-        # clear out everything at the end of a request
-        # resetting the state back and returning the blocks
-        # back for use by other requests
-        for b in reversed(req.block_ids):
-            self.ref_cnt[b] -= 1
-            if self.ref_cnt[b] == 0:
-                self.free[b] = None
-        req.block_ids = []
-
-@dataclass
-class ScheduledRequest:
-    req: Request        # the live request
-    num_computed: int   # KV present before this foward pass
-    num_new: int        # how many tokens this forward will process
-
-    @property
-    def completes_prompt(self):
-        return self.num_computed + self.num_new >= self.req.num_tokens
-
-class Scheduler:
-
-    def __init__(self, cfg: Config, kv: KVCacheManager):
-        self.cfg = cfg
-        self.kv = kv
-        self.waiting: deque[Request] = deque() # FIFO of not yet admitted (or preempted) requests
-        self.running: list[Request] = [] # currently holding KV pages (from oldest to newest)
-
-    def add(self, req: Request):
-        self.waiting.append(req)
-
-    def has_work(self) -> bool:
-        return bool(self.waiting or self.running)
-
-    def schedule(self) -> list[ScheduledRequest]:
-
-        # one token budget is shared by prefill chunks and decode tokens, so a long
-        # prompt can never stall decodes for more than one steps worth of tokens
-        budget = self.cfg.max_num_batched_tokens
-
-        # plan for each request id how many tokens it runs this step
-        plan: dict[str, int] = {}
-
-        # if we evict anyone, dont admit new work
-        preempted = False
-
-        # 1. running requests
-        i = 0
-        # self.running is all of the currently running tasks, we loop through all of them
-        # as long as we have some budget left
-        while i < len(self.running) and budget > 0:
-
-            # grab that request that is running
-            req = self.running[i]
-
-            # what this request still owes. 1 token in decode (the token just
-            # sampled), or the rest of its prompt chunk. num_tokens counts 
-            # prompt + everything generated so far
-            n = min(req.num_tokens - req.num_computed_tokens, budget)
-
-            # allocate() checks if a request can fit or not. 
-            # running is in admit order (oldest at [0] newest at [-1])
-            # we only ever evict from the newest end, so a request is never
-            # preempted to make room for one younger than it. 
-            while not self.kv.allocate(req, n):
-
-                # pop will always evict the newest entry, this is so we can get the
-                # older stuff done first before resuming the newer ones
-                # for example, lets say we have requests [A B C], where C is the newest
-                # and A is the oldest. i is currently on A, we try allocate(A, n), if
-                # it fails, we will evict C and retry. If allocate(A, n) fails again, 
-                # we will evict B and retry. If it still breaks (the victim is the req)
-                # then we evict A and break, A is no longer running so the outer loop
-                # stops too and A is not added to the plan
-                victim = self.running.pop()
-                victim.was_preempted = True
-
-                # drops the victims pages. All shared prefix pages (ref_cnt > 1)
-                # will survive, the rest return to the free queue (tail first). Hashes
-                # are also kept so full blocks remain findable for future potential
-                # cache hits
-                self.kv.free_request(victim)
-
-                # Its KV is gone, so it restarts from scratch next time. Its
-                # token_ids (prompt + generated so far) are untouched, so the
-                # recompute covers both. full blocks usually come back from the
-                # prefix cache, the partial tail page is always recomputed.
-                victim.num_computed_tokens = 0
-
-                # we will put the victim at the front of the waiting list so it retries
-                # before any brand new requests. We dont do this on this call, as preempted=True
-                # will skip phase 2, we dont admit anyone new as our scheduler is currently
-                # oversubscribed
-                self.waiting.appendleft(victim)
-
-                # victim always comes from index >= i and plan[] is only written after this 
-                # loop, so this is always 0 in practice anyway, but we keep it just for 
-                # completeness
-                budget += plan.pop(victim.request_id, 0)
-
-                # set flag that something was skipped
-                preempted = True
-
-                # req is the newest running request, there is nobody younger to evict 
-                # anymore, so it preempts itself. If it is also the only running request
-                # the cache simply cannot hold it and will retry forever. We break here
-                # but a more complete version would verify that the cache fits the max_model_len
-                # tokens, but we keep it simple here
-                if victim is req:
-                    break
-
-            # the req preempted itself above, stop scheduling running requests, 
-            # entirely this step.
-            if req not in self.running:
-                break
-
-            # if req survived, we will reserve n tokens
-            plan[req.request_id] = n
-
-            # remove n tokens from budget
-            budget -= n
-
-            # move onto the next request
-            i += 1
-
-        # 2. waiting requests (skip if we just had to preempt as the cache is already tight)
-        while (not preempted and self.waiting and budget > 0
-               and len(self.running) < self.cfg.max_num_seqs):
-
-            # whats currently on the waiting list
-            req = self.waiting[0]
-
-            # see if anythign is cached here to reuse (whole blocks only)
-            cached = self.kv.find_cached_prefix(req)
-
-            # Tokens not covered by cache hits, capped by the budget. Vecause
-            # find_cached_prefix caps hits at (num_tokens - 1) // B, atleast one
-            # token always runs, so the results can produce logits
-            n = min(req.num_tokens - len(cached) * self.cfg.block_size, budget)
-
-            # No preemption in this phase, an admitted request outranks a waiting one, 
-            # then we break, not continue. The head of the queue blocks the rest (FIFO)
-            # even if a shorter request behind it would ift
-            if not self.kv.allocate(req, n, cached):
-                break
-
-            # if it fit, then we will remove the req from our list of waiting
-            self.waiting.popleft()
-
-            # KV that already exists for this request before the forward pass
-            req.num_computed_tokens = len(cached) * self.cfg.block_size
-
-            # this is for reporting only, keeps the best hit ever seen (a readmission
-            # after preemption can be colder if pages were evicted meanwhile)
-            req.num_cached_tokens = max(req.num_cached_tokens, req.num_computed_tokens)
-
-            # newest = tail = first victim if phase 1 of a future step runs out of pages
-            self.running.append(req)
-
-            # reserve this requests slice of the current forward pass
-            plan[req.request_id] = n
-            budget -= n
-
-        # 3. emit the batch in running order
-        batch = []
-        for req in self.running:
-            # for every running request create a ScheduledRequest
-            if req.request_id in plan:
-                # Capture num_computed_tokens before advancing it: the runner
-                # needs the old value for positions and slots, and
-                # completes_prompt compares it against num_tokens.
-                batch.append(ScheduledRequest(req, req.num_computed_tokens, plan[req.request_id]))
-
-                # Advanced optimistically, before the model has run.
-                req.num_computed_tokens += plan[req.request_id]
-
-        return batch
-
-    def finish(self, req: Request, reason: str) -> None:
-        req.finished, req.finish_reason = True, reason
-        if req in self.running:
-            self.running.remove(req)
-        elif req in self.waiting:
-            self.waiting.remove(req)
-        self.kv.free_request(req)
-
 @dataclass
 class AttnMetadata:
     slot_mapping: torch.Tensor          # [T]
@@ -661,7 +150,8 @@ def torch_ref_attention(
         k_cache, 
         v_cache, 
         meta,
-        scale
+        scale,
+        window=None
 ):
     out = torch.empty_like(q)
     
@@ -697,7 +187,15 @@ def torch_ref_attention(
         # q@4     T  T  T  T  T  x  
         # q@5     T  T  T  T  T  T
         q_pos = torch.arange(kv_len - q_len, kv_len, device=q.device)
-        mask = torch.arange(kv_len, device=q.device)[None, :] <= q_pos[:, None]
+        k_pos = torch.arange(kv_len, device=q.device)[None, :]
+        mask = k_pos <= q_pos[:, None]
+
+        # sliding window, e.g. window = 3:
+        # keys    0  1  2  3  4  5
+        # q@4     x  x  T  T  T  x
+        # q@5     x  x  x  T  T  T
+        if window is not None:
+            mask &= k_pos > q_pos[:, None] - window
 
         # use SDPA
         o = F.scaled_dot_product_attention(
@@ -707,868 +205,20 @@ def torch_ref_attention(
 
     return out
 
-def flash_attention(q, k_cache, v_cache, meta, scale):
+def flash_attention(q, k_cache, v_cache, meta, scale, window=None):
     return flash_attn_varlen_func(
         q, k_cache, v_cache,
         cu_seqlens_q=meta.query_start_loc, cu_seqlens_k=meta.cu_seqlens_k,
         max_seqlen_q=meta.max_query_len, max_seqlen_k=meta.max_seq_len,
-        softmax_scale=scale, causal=True, block_table=meta.block_table
+        softmax_scale=scale, causal=True, block_table=meta.block_table,
+        window_size=(-1, -1) if window is None else (window - 1, 0),
     )
 
-def triton_attention(q, k_cache, v_cache, meta, scale):
-    return tk.paged_attention(q, k_cache, v_cache, meta, scale)
+def triton_attention(q, k_cache, v_cache, meta, scale, window=None):
+    return tk.paged_attention(q, k_cache, v_cache, meta, scale, window=window)
 
-def shard_config(cfg, tp: int, rank: int, expert_parallel: bool = False):
-    """
-    The per-GPU model is the same architecture with 1/tp of the attention
-    heads, KV heads and MLP width, so the model code needs no changes at all.
-    MoE models also get 1/tp of every expert's width (TP-MoE), or with
-    expert_parallel, all the width of 1/tp of the experts (see SparseMoE)
-    """
-    H, Hkv, I = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.intermediate_size
-    assert H % tp == 0 and Hkv % tp == 0 and I % tp == 0, \
-        f"heads {H}, kv heads {Hkv}, intermediate {I} must all divide by tensor parallel size {tp}"
 
-    ### Create a copy of the config ###
-    cfg = copy.deepcopy(cfg)
-
-    ### Update the config ###
-    cfg.head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // H  # keep the full model's head size
-    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.intermediate_size = H // tp, Hkv // tp, I // tp
-
-    ### MoE: either slice every expert (like the dense MLP) or hand out whole experts ###
-    E = getattr(cfg, "num_experts", 0) or 0
-    if E and expert_parallel:
-        assert E % tp == 0, f"{E} experts must divide by tensor parallel size {tp}"
-        cfg.local_experts = (rank * E // tp, E // tp)   # (first global expert id, how many)
-    elif E:
-        assert cfg.moe_intermediate_size % tp == 0, \
-            f"moe_intermediate_size {cfg.moe_intermediate_size} must divide by tensor parallel size {tp}"
-        cfg.moe_intermediate_size //= tp
-
-    return cfg
-
-def load_shard(fh, key: str, rank: int, tp: int) -> torch.Tensor:
-    """
-    read only this rank's slice of a checkpoint tensor (get_slice avoids
-    loading the whole thing). Weights are [out_features, in_features]
-    
-    fh comes from the weight in 
-    
-    with safe_open("model.safetensors", framework="pt", device="cpu") as fh:
-        weight = load_shard(fh, "model.layers.0.self_attn.q_proj.weight", rank=0, tp=2)
-
-    which runs on CPU. But when loading into the GPU we only want to load the shard
-    we care about or we risk OOM
-    """
-
-    ### If we just have 1 gpu then nothing to really do here, return ###
-    if tp == 1:
-        # .get_tensor() loads the entire tensor into a PyTorch tensor.
-        return fh.get_tensor(key)
-
-    ### get_slice() lets us read a only a part of the tensors (it is a lazy slide handle) ###
-    sl = fh.get_slice(key)
-
-    ### Get the shape of that tensor ###
-    shape = sl.get_shape()
-
-    ### If it is column prallel we split along dimension 0 ###
-    ### basically our weights are (M x N), if tp=2, we have two separate (M/2 x N) ###
-    ### and this is splitting on the output dim of our matmul (as we transpose before matmul)
-    if any(p in key for p in COLUMN_PARALLEL):          # weight and bias: split outputs
-        n = shape[0] // tp
-        return sl[rank * n:(rank + 1) * n]
-    
-    ### If we are row parallel we split on the second dimension ###
-    if any(p in key for p in ROW_PARALLEL):
-
-        ### Bias is added after the all reduce, the bug here would be if every worker added the 
-        ### bias. If we have two workers we would add the bias twice! So instead we just ensure that
-        ### only rank 0 adds the bias, everything else just adds 0
-        if key.endswith("bias"):                        
-            t = sl[:]
-            return t if rank == 0 else torch.zeros_like(t)
-
-        ### Otherwise slice and return 
-        n = shape[1] // tp                             
-        return sl[:, rank * n:(rank + 1) * n]
-
-    ### all other parameters are replicated
-    return sl[:]                                         
-
-def tp_all_reduce(x: torch.Tensor) -> torch.Tensor:
-    """
-    Sum row-parallel partial outputs across GPUs.
-
-    Worker 0 computes y0 = x0 @ W0.
-    Worker 1 computes y1 = x1 @ W1.
-
-    All-reduce sums the partial outputs:
-        y = y0 + y1
-
-    Both workers receive the complete output y.
-    """
-    if TP_SIZE > 1:
-        # if it fits launch it on our own P2P comm
-        if TP_P2P is not None and TP_P2P.fits(x):
-            return TP_P2P(x)
-        dist.all_reduce(x)
-    return x
-
-class RMSNorm(nn.Module):
-    """x / rms(x) * weight, computed in fp32"""
-    def __init__(self, dim, eps):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    def forward(self, x):
-        xf = x.float() # float32
-        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) \
-                                 + self.eps) * self.weight.float()).to(x.dtype) # round to bf16
-    
-def rotary(x, cos, sin):
-    x1, x2 = x.float().chunk(2, dim=-1)
-    cos, sin = cos[:, None], sin[:, None]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).to(x.dtype)
-
-def make_linear(cfg, in_features: int, out_features: int, bias: bool = False):
-    if getattr(cfg, "quant", None) == "q8_0":
-        return tq.QLinear(in_features, out_features, bias)
-    return nn.Linear(in_features, out_features, bias=bias)
-
-class Attention(nn.Module):
-    def __init__(self, cfg, layer_idx: int):
-        super().__init__()
-        self.H = cfg.num_attention_heads
-        self.Hkv = cfg.num_key_value_heads
-        self.D = getattr(cfg, "head_dim", None) or cfg.hidden_size // self.H
-
-        ### qwen2 hardcodes true, but other models (llama, qwen3) expose attention_bias in config
-        qkv_bias = getattr(cfg, "attention_bias", False) or cfg.model_type == "qwen2"
-
-        ### q, k and v in ONE matmul (QKVParallelLinear from vLLM)
-        self.qkv_sizes = [self.H * self.D, self.Hkv * self.D, self.Hkv * self.D]
-        self.qkv_proj = make_linear(cfg, cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias)
-        self.o_proj = make_linear(cfg, self.H * self.D, cfg.hidden_size)
-
-        self.qk_norm = cfg.model_type in ("qwen3", "qwen3_moe")  # Qwen3 normalizes q and k per head
-        if self.qk_norm:
-            self.q_norm = RMSNorm(self.D, cfg.rms_norm_eps)
-            self.k_norm = RMSNorm(self.D, cfg.rms_norm_eps)
-
-        self.layer_idx = layer_idx
-        self.kv_cache = None  # [2, num_blocks, block_size, Hkv, D]
-
-    def forward(self, x, cos, sin):
-        return self.output(self.attend(*self.project(x, cos, sin)))
-
-    def project(self, x, cos, sin):
-        """Everything before the paged attention: q/k/v projection, q/k norm, RoPE"""
-        T = x.shape[0] # x is passed in as packed
-
-        # one GEMM, then views into its output (no copies, the kernels take strides)
-        q, k, v = self.qkv_proj(x).split(self.qkv_sizes, dim=-1)
-        q = q.view(T, self.H, self.D)
-        k = k.view(T, self.Hkv, self.D)
-        v = v.view(T, self.Hkv, self.D)
-
-        ### Optionally use triton kernels for fused ops ###
-        if TRITON_KERNELS:
-            ### q/k norm and rotary embeds in one kernel inplace. Once there is 
-            ### a KVCache (not during any profiling runs), the same kernel
-            ### will also write to this steps K,V directly
-            meta = ATTN_META
-            cache_args = {}
-            if meta is not None:
-                cache_args = {
-                    "v": v, 
-                    "k_cache": self.kv_cache[0],
-                    "v_cache": self.kv_cache[1],
-                    "slot_mapping": meta.slot_mapping
-                }
-
-            tk.qk_norm_rope(q, k, cos, sin,
-                            self.q_norm.weight if self.qk_norm else None,
-                            self.k_norm.weight if self.qk_norm else None,
-                            self.q_norm.eps if self.qk_norm else 0.0,
-                            **cache_args)
-        else:
-            if self.qk_norm:
-                q, k = self.q_norm(q), self.k_norm(k)
-
-            q, k = rotary(q, cos, sin), rotary(k, cos, sin)
-
-        return q, k, v
-
-    def output(self, out):
-        """Everything after the paged attention: o_proj (+ the tensor-parallel all-reduce)"""
-        # row parallel: under tensor parallelism each GPU only has its own heads' share
-        return tp_all_reduce(self.o_proj(out.reshape(out.shape[0], -1)))
-
-    def attend(self, q, k, v):
-        """
-        The paged part of attention:
-
-            1) write this steps new K/V into the page pool
-            2) attend over each requests context
-        """
-        meta = ATTN_META # read from global
-
-        if meta is None:  # profiling run: shapes only
-            return q * 0
-
-        # Write this step's new K/V into the page pool before attention
-        # (slot_mapping has one slot per token, padding tokens go to the null page 0)
-        # if using triton kernels, then this was already fused in earlier
-        k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
-
-        if not TRITON_KERNELS:
-            k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k)
-            v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v)
-
-        return ATTN_FN(q, k_cache, v_cache, meta, self.D ** -0.5)
-
-class MLP(nn.Module):
-    def __init__(self, cfg):
-        super().__init__()
-        self.gate_up_sizes = [cfg.intermediate_size, cfg.intermediate_size]
-        self.gate_up_proj = make_linear(cfg, cfg.hidden_size, 2 * cfg.intermediate_size)
-        self.down_proj = make_linear(cfg, cfg.intermediate_size, cfg.hidden_size)
-
-    def forward(self, x):
-        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
-        if TRITON_KERNELS:
-            return tp_all_reduce(self.down_proj(tk.silu_and_mul(gate, up)))
-        return tp_all_reduce(self.down_proj(F.silu(gate) * up))
-
-def is_moe_layer(cfg, i: int) -> bool:
-    """
-    Return whether decoder layer i uses an MoE feed-forward network.
-
-    if config has num_experts not 0, if layer i is not an mlp (dense) layer
-    and does this layer fall on the MoE schedule (for example every 3rd layer
-    might be MoE). we do i+1 as layer indices start at 0
-    """
-    return bool(getattr(cfg, "num_experts", 0)) \
-        and i not in (getattr(cfg, "mlp_only_layers", None) or []) \
-        and (i + 1) % getattr(cfg, "decoder_sparse_step", 1) == 0
-
-def moe_reference(x, w13, w2, topk_weights, topk_ids):
-    """
-    Reference MoE: Loop over local experts, process the tokens
-    routed to each expert, and accumulate their weighted outputs. 
-
-    main issue is nonzero() that produces a data-dependent GPU-to-host
-    sync, making it unusable for cuda graph capture, the fused triton
-    implementation solves this
-    """
-
-    # x: [num_tokens, hidden_size]
-    # w13: [num_experts, 2 * intermediate_size, hidden_size]
-    # w2: [num_experts, hidden_size, intermediate_size]
-    # topk_weights: [num_tokens, top_k]
-    # topk_ids: [num_tokens, top_k]
-    #
-    # topk_ids[t, k] identifies the expert selected for token t at routing
-    # topk_ids = torch.tensor([
-    #     [0, 2],  # token 0 selects experts 0 and 2
-    #     [1, 0],  # token 1 selects experts 1 and 0
-    #     [2, 1],  # token 2 selects experts 2 and 1
-    # ])
-
-    # topk_weights = torch.tensor([
-    #     [0.3, 0.7],  
-    #     [0.1, 0.9],  
-    #     [0.4, 0.6],  
-    # ])
-
-    # on e = expert 2:
-    # tok = [0, 2]       # which tokens were assigned to expert 2?
-    # slot = [1, 0]      # of the topk, which of the k was it?
-
-    ### Create empty output to accumulate expert results into
-    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
-
-    ### get the intermediate size
-    I = w2.shape[-1]
-
-    ### For every expert
-    for e in range(w13.shape[0]):
-
-        ### find every token and top-k slot assignment routed to expert e. 
-        ### tok cotains the token index (which token), slot is if the current expert
-        ### is assigned to that token. If some token is not assigned to 
-        tok, slot = (topk_ids == e).nonzero(as_tuple=True)
-
-        ### If empty, no tokens were assigned to this expert, skip
-        if tok.numel() == 0:
-            continue
-
-        ### Otherwise index out only the tokens active for this expert
-        ### and matmul with the w13[e].t() -> (T x H) @ (H x 2I)
-        h = x[tok] @ w13[e].t()                      
-
-        ### Swiglu on the two halves -> (T x I)
-        h = F.silu(h[:, :I]) * h[:, I:]
-
-        ### (h @ w2[e].t()).float() -> (T x I) @ (I x H) = (T x H)
-        ### * topk_weights[tok, slot, None] -> index out the assigned weight for this expert and mul
-        ### out.index_add_(0, tok...) -> in this token position add the weighted output in the final out
-        out.index_add_(0, tok, (h @ w2[e].t()).float() * topk_weights[tok, slot, None])
-
-    return out.to(x.dtype)
-
-class SparseMoE(nn.Module):
-    """
-    Replaces the MLP in MoE layers. A small router scores every expert for every token, 
-    the top_k experts run, and their outputs are summed weighted by their router probs
-
-    The checkpoint stores each expert seperately like (expert.5.gate_proj.weight, ...)
-    so we stack them into one and our kernel can index any expert by an offset
-
-        w13: [E_local, 2 * I, H]   gate rows, then up rows
-        w2:  [E_local, H, I]
-
-    Under tensor parallel there are two ways to split the experts:
-
-        TP-MoE: Every GPU holds all E experts, but each cut to I/tp of its
-                width just like a dense MLP. This way we get perfect load 
-                balance across GPUs
-        
-        Expert Parallel: GPU holds whole experts, so if we have 32 experts
-                         and 2 gpus, each holds 16 experts. Each gpu has
-                         its copy of the full input hidden state, so each 
-                         runs its own experts on the tokens routed to them
-                         and writes zero for the rest. (i.e. if token 8
-                         is assigned to expert 7 and 14, and GPU0 holds experts
-                         0-15 and GPU1 holds 16-31, then GPU0 will do the weighted
-                         sum of the expert outputs and GPU1 will just set 0 for that token. 
-                         On the other hand if the experts are 7 and 20, then
-                         GPU0 will run expert 7 and multiply by weight, GPU1 will
-                         will run expert 20 and multiply by weight, at the end we
-                         sum the contributions from different GPUs and that does
-                         the full accumulation!)
-
-    """
-    def __init__(self, cfg):
-        super().__init__()
-
-        ### Grab configuration shape
-        self.E = cfg.num_experts
-        self.H = cfg.hidden_size
-        self.I = cfg.moe_intermediate_size
-        self.top_k = cfg.num_experts_per_tok
-        self.norm_topk_prob = getattr(cfg, "norm_topk_prob", True) # apply softmax to topk router logits
-
-        ### the router is tiny, every GPU keeps a full copy and routes every token ###
-        self.gate = nn.Linear(self.H, self.E, bias=False)
-
-        # get which experts this rank is responsible for
-        self.first_expert, self.num_local = getattr(cfg, "local_experts", (0, self.E))
-        self.expert_parallel = self.num_local < self.E
-
-        self.quant = getattr(cfg, "quant", None)
-        if self.quant:
-            self.w13_stack = tq.ExpertStack(self.num_local, 2 * self.I, self.H)
-            self.w2_stack = tq.ExpertStack(self.num_local, self.H, self.I)
-        else:
-            self.w13 = nn.Parameter(torch.empty(self.num_local, 2 * self.I, self.H))
-            self.w2 = nn.Parameter(torch.empty(self.num_local, self.H, self.I))
-
-        ### global expert id -> local id on this GPU, or -1 if another GPU owns it ###
-        expert_map = torch.full((self.E,), -1, dtype=torch.long)
-        expert_map[self.first_expert:self.first_expert + self.num_local] = torch.arange(self.num_local)
-        self.register_buffer("expert_map", expert_map, persistent=False)
-
-    def expert_weights(self):
-        if self.quant:
-            return self.w13_stack.w, self.w2_stack.w
-        else:
-            return self.w13, self.w2
-
-    def _place(self, e, proj, w):
-        """
-        place expert e's gate/up/down into the stacked weights
-        """
-        I = self.I
-        if self.quant:
-            # proj is "gate_proj", "up_proj", "down_proj"
-            # gate and up share a matrix, so gate starts at 0, but up starts at I (halfway point)
-            stack, start = {"gate_proj": (self.w13_stack, 0), "up_proj": (self.w13_stack, I),
-                            "down_proj": (self.w2_stack, 0)}[proj]
-            stack.put(e, start, w)
-
-        else:
-            dst = {"gate_proj": self.w13[e, :I], "up_proj": self.w13[e, I:], "down_proj": self.w2[e]}[proj]
-            dst.copy_(w)
-
-    def load_expert(self, expert: int, proj: str, fh, key: str, rank: int, tp: int) -> bool:
-        """copy one checkpoint tensor (experts.{expert}.{proj}.weight) into the stacked weights"""
-        e = expert - self.first_expert
-        if not 0 <= e < self.num_local:
-            return False                          # another GPU's expert, don't even read it
-
-        ### EP keeps whole experts. TP-MoE slices gate/up by rows and down by columns ###
-        ### exactly like the dense MLP, which load_shard does by name (quantized weights too) ###
-        w = fh.get_tensor(key) if self.expert_parallel else load_shard(fh, key, rank, tp)
-        self._place(e, proj, w)
-        return True
-
-    def load_expert_weight(self, expert, proj, w, rank, tp):
-        """
-        load expert for a GGUF's expert, which comes stacked and already decoded. W is one expert
-        of shape [N x K] in the file's format
-        """
-        e = expert - self.first_expert
-        if not 0 <= e < self.num_local:
-            return False
-        if tp > 1 and not self.expert_parallel:
-            if proj == "down_proj":
-                n = w.shape[1] // tp
-                w = w[:, rank * n:(rank + 1) * n]
-            else:
-                n = w.shape[0] // tp
-                w = w[rank * n:(rank + 1) * n]
-        self._place(e, proj, w)
-        return True
-    
-    def forward(self, x):
-        if TRITON_KERNELS:
-            ### the routing below in one kernel, then the fused expert GEMMs ###
-            topk_weights, topk_ids = tk.moe_route(self.gate(x), self.top_k, self.norm_topk_prob,
-                                                  self.expert_map)
-
-            w13, w2 = self.expert_weights()
-            fused_moe = tq.fused_moe if self.quant else tk.fused_moe
-
-            # tensor parallel with our all-reduce: it sums each token's top_k expert rows too
-            # one kernel instead of fused_moe's sum and then the all-reduce
-            if TP_P2P is not None and TP_P2P.fits(x, 1):
-                rows = fused_moe(x, w13, w2, topk_weights, topk_ids, sum_topk=False, num_experts=self.E)
-                return TP_P2P(rows, topk=self.top_k)
-            return tp_all_reduce(fused_moe(x, w13, w2, topk_weights, topk_ids, num_experts=self.E))
-        
-        ### route: softmax over all experts, keep the top_k, optionally renormalize them ###
-        probs = self.gate(x).float().softmax(-1)
-        topk_weights, topk_ids = probs.topk(self.top_k, dim=-1)
-        if self.norm_topk_prob:
-            topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True)
-
-        ### global ids -> local ids (-1 for other GPUs' experts under EP) ###
-        topk_ids = self.expert_map[topk_ids]
-
-        ### all reduce between GPUs
-        return tp_all_reduce(moe_reference(x, self.w13, self.w2, topk_weights, topk_ids))
-
-class DecoderLayer(nn.Module):
-    def __init__(self, cfg, i):
-        super().__init__()
-        self.self_attn = Attention(cfg, i)
-        self.mlp = SparseMoE(cfg) if is_moe_layer(cfg, i) else MLP(cfg)
-        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-
-    """
-    The residual stream travels as two tensors, (x, residual), the stream being
-    residual + x: the add is folded into the next norm. Why, from the fused kernels:
-
-        Our RMSNorm triton kernel optionally allows us to fuse the residual connection. What 
-        that means is we see that self.post_attention_layernorm for example applies to 
-
-            norm2(residual + attn_out)
-
-        Now this would incur two kernel launches, one for the sum, one for the norm. A cheaper
-        fused op would be:
-
-            residual: B x T x E
-            attn_out: B x T x E
-
-            each triton thread loads both a row of residual and a row of attn_out, do the sum
-            right there and then norm that row, basically the idea of fusing our operations!
- 
-        Now above the norm operation above:
-
-
-            LAYER 1:
-
-            input: x0
-            norm1: rmsnorm1(input)
-            attn_out: attention(norm1)
-            residual1: input + attn_out
-
-            norm2: rmsnorm2(residual1)
-            mlp_out: mlp(norm2)
-            residual2: residual1 + mlp_out
-
-            LAYER 2:
-                        
-            input: residual2
-            norm1: rmsnorm1(input)
-            attn_out: attention(norm1)
-            residual1: residual2 + attn_out
-
-            norm2: rmsnorm2(residual1)
-            mlp_out: mlp(norm2)
-            residual2: residual1 + mlp_out
-
-
-        So we can easily fuse:
-
-            residual1: x0 + attn_out
-            norm2: rmsnorm2(residual1)
-
-            into
-
-            residual1, norm2 = fusedrmsnorm2(x0, attn_out)
-
-            
-        The challenge is rmsnorm1 in the next layer. Notice that the input to rnsnorm1 in layer 2 is
-        residual2, which was residual1 + mlp_out. To fuse it in the rms norm we must
-        then pass both the residual1 AND the mlp_out from the previous transformer block
-        to the next and then compute:
-
-        LAYER 2:
-                                
-        input: residual1, mlp_out
-        residual_2, norm1 = fusedrmsnorm1(residual1, mlp_out)
-
-    The plain torch path uses the same (x, residual) convention, just with an
-    ordinary add before each norm (add_rmsnorm does one or the other)
-    """
-
-    def forward(self, x, residual, cos, sin):
-        """(x, residual) -> (x, residual) for the next layer. residual=None for the first layer"""
-        h, residual = add_rmsnorm(self.input_layernorm, x, residual)
-        h, residual = add_rmsnorm(self.post_attention_layernorm, self.self_attn(h, cos, sin), residual)
-        return self.mlp(h), residual
-
-def add_rmsnorm(norm: RMSNorm, x, residual):
-    """
-    residual += x, then norm(residual): one kernel with the Triton kernels on.
-    Returns (normed, residual). residual=None (the first layer): nothing to add yet
-    """
-    if TRITON_KERNELS:
-        if residual is None:
-            return tk.rmsnorm(x, norm.weight, norm.eps), x
-        return tk.rmsnorm(x, norm.weight, norm.eps, residual=residual), residual
-    residual = x if residual is None else residual + x
-    return norm(residual), residual
-
-def llama3_rope_scaling(inv_freq, rope):
-    """
-    llama 3.1 stretches rope to long contexts by frequency band
-    """
-    factor, low, high = rope["factor"], rope["low_freq_factor"], rope["high_freq_factor"]
-    old_context = rope["original_max_position_embeddings"]
-    wavelen = 2 * math.pi / inv_freq
-    scaled = torch.where(wavelen > old_context / low, inv_freq / factor, inv_freq)
-
-    smooth = (old_context / wavelen - low) / (high - low)
-    blended = (1 - smooth) * scaled / factor + smooth * scaled
-    in_between = (wavelen >= old_context / high) & (wavelen <= old_context / low)
-    return torch.where(in_between, blended, scaled)
-
-class Model(nn.Module):
-    """Llama / Qwen2 / Qwen3 / Qwen3-MoE (the model_types in SUPPORTED_MODELS)"""
-
-    def __init__(self, cfg, max_position: int):
-        super().__init__()
-
-        self.cfg = cfg
-
-        # Under tensor parallel, each GPU only stores its slice of the embedding table
-        # just like lm_head later. We can split and then all reduce after
-        self.embed_tokens = nn.Embedding(-(-cfg.vocab_size // TP_SIZE), cfg.hidden_size)
-
-        self.layers = nn.ModuleList(DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
-        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.tie = getattr(cfg, "tie_word_embeddings", False)
-
-        if not self.tie:
-            ### If the weights arent tied we need a separate lm head (typical for larger models)
-            ### Also if tensor parallel, each worker will be responsible for a part of the 
-            ### vocabulary (otherwise the full load only falls on rank 0) 
-            per_rank_output = -(-cfg.vocab_size // TP_SIZE) # ceiling division
-            self.lm_head = make_linear(cfg, cfg.hidden_size, per_rank_output)
-
-        # RoPE table indexed by absolute position
-        rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
-        rope_type = rope.get("rope_type", rope.get("type", "default"))
-        assert rope_type in ("default", "llama3"), f"RoPE type {rope_type!r} isn't supported (default, llama3)"
-        
-        theta = getattr(cfg, "rope_theta", None) or rope.get("rope_theta", 10000.0)
-        D = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
-
-        inv_freq = 1.0 / theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
-        if rope_type == "llama3":
-            inv_freq = llama3_rope_scaling(inv_freq, rope)
-        freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
-        self.register_buffer("cos", freqs.cos().float(), persistent=False)
-        self.register_buffer("sin", freqs.sin().float(), persistent=False)
-
-    def embed(self, input_ids):
-        """
-        With Tensor Parallel no GPU has the whole table, so each one looks up
-        the tokens in its own slice and leaves zero everywhere else. The all-reduce
-        then adds them up to get the full embedding everywhere. This mainly saves
-        some per-gpu memory as each doesn't need to store the full table
-        """
-
-        if TP_SIZE == 1:
-            return self.embed_tokens(input_ids)
-
-        # the token ids this gpu holds are from lo to lo + n
-        n = self.embed_tokens.num_embeddings
-        lo = TP_RANK * n
-        mine = (input_ids >= lo) & (input_ids < lo + n)
-
-        # offset to start at 0 (clamp just keeps the other gpus indexes in bound)
-        # but of course they will be garbage data so we multiply by the mask, 
-        # zeroing out all the positions this GPU is not responsible for
-        x = self.embed_tokens((input_ids - lo).clamp(0, n-1)) * mine.unsqueeze(-1)
-
-        return tp_all_reduce(x)
-
-    def forward(self, input_ids, positions):
-        cos, sin = self.cos[positions], self.sin[positions]
-        x, residual = self.embed(input_ids), None
-        for layer in self.layers:
-            x, residual = layer(x, residual, cos, sin)
-        return add_rmsnorm(self.norm, x, residual)[0]     # the last residual add + final norm
-
-    def logits(self, hidden):
-        ### method to get logits
-        if TP_SIZE == 1:
-            return hidden @ self.embed_tokens.weight.t() if self.tie else self.lm_head(hidden)
-
-        ### If distributed, each rank predicts its own chunk of the vocab (for each token)
-        ### and if we have 2 gpus, each GPU predcts half the vocab that needs to be gathered
-        V = self.cfg.vocab_size
-        n = -(-V//TP_SIZE) # ceiling div
-
-        ### If weights are tied, this is easy, this GPU already only contains this slice of 
-        ### the vocabularize size, so just multiply and move on!
-        if self.tie:
-            part = hidden @ self.embed_tokens.weight.t()
-
-        ### If the LM Head doesnt share weights then those weights have been split, and
-        ### if our goal is the final [T x V], each gpu has a portion of those V (zeroed out)
-        ### for invalid locations
-        else:
-            part = self.lm_head(hidden)
-
-        ### Each rank now has [T x ceil(V/TP_SIZE)] outputs, we need to concat on the last dimension
-        ### So rank 0 (responsible for sampling) has the full vocab size
-        parts = part.new_empty(TP_SIZE, *part.shape)
-        dist.all_gather_into_tensor(parts, part.contiguous())
-
-        ### [GPU, row, slice] -> [row, GPU * slice] = [row, vocab].
-        return parts.permute(1,0,2).reshape(part.shape[0], TP_SIZE * n)[:, :V] # clipped to actual vocabulary
-
-def load_model(name, 
-               dtype, 
-               max_position, 
-               tp_rank = 0, 
-               tp_size = 1, 
-               expert_parallel=False,
-               quantize=None,
-               gguf=None
-):
-    """
-    Helper method to load weights into the model (this ranks shard of them). With gguf the
-    weights come from that llama.cpp file, and name only supplies config.json and the tokenizer
-    """
-
-    path = name if os.path.isdir(name) else snapshot_download(
-        name, allow_patterns=["*.json", "tokenizer*", "*.txt"] + ([] if gguf else ["*.safetensors"])
-    )
-
-    cfg = AutoConfig.from_pretrained(path)
-    assert cfg.model_type in SUPPORTED_MODELS, f"model_type {cfg.model_type!r} isn't supported, these are: {SUPPORTED_MODELS}"
-
-    if tp_size > 1:
-        cfg = shard_config(cfg, tp_size, tp_rank, expert_parallel)
-    cfg.quant = quantize          # read by SparseMoE and make_linear
-
-    qcfg = getattr(cfg, "quantization_config", None) or {}
-    method = qcfg.get("quant_method")
-    assert method in (None, *PREQUANTIZED), f"{method} checkpoints aren't supported (these are: {PREQUANTIZED})"
-    if method:
-        assert quantize, f"a {method} checkpoint loads into the quantized layers (Config sets quantize for it)"
-    if method == "fp8":
-        assert qcfg.get("fmt", "e4m3") == "e4m3" and qcfg.get("weight_block_size") == [tq.FP8_BLOCK] * 2, \
-            f"only e4m3 FP8 in blocks of {tq.FP8_BLOCK} x {tq.FP8_BLOCK} is supported, this one is {qcfg}"
-    elif method in ("awq", "gptq"):
-        assert qcfg.get("bits") == 4, f"only 4-bit {method} is supported, this one is {qcfg}"
-        assert method != "awq" or qcfg.get("version", "gemm") == "gemm", f"only AWQ's gemm packing is supported: {qcfg}"
-        assert method != "gptq" or qcfg.get("checkpoint_format", "gptq") == "gptq", f"only GPTQ's v1 format is supported: {qcfg}"
-    parts_of = tq.HF_QUANT_PARTS.get(method, ())
-
-    # load model in our wanted dtype
-    torch.set_default_dtype(dtype)
-    with torch.device("cuda"):
-        model = Model(cfg, max_position)
-
-    # set back to the standard float32
-    torch.set_default_dtype(torch.float32)
-    params = dict(model.named_parameters())
-    loaded, unused = set(), []
-
-    # tq needs Triton, so only touch it when quantizing (isinstance against () is always False)
-    qlinear = tq.QLinear if quantize else ()
-    qweights = (tq.Q8Weight, tq.Q4KWeight) if quantize else ()
-
-    def assign(path, attr, src, rows=None):
-        # path: lm_head
-        # attr: weight
-        # src: tensor to copy in (or a tq.Q8Weight / Q4KWeight)
-        # rows: what row indexed to copy into
-
-        # search for a key like "lm_head"
-        module = model.get_submodule(path)
-        quantized = isinstance(src, qweights)
-
-        # a QLinear keeps quantized weights as they are, and quantizes bf16 to Q8_0 on the way in
-        if isinstance(module, qlinear) and attr == "weight":
-            w = src if quantized else tq.Q8Weight(*tq.quantize_q8_0(src))
-            start = rows.start if rows is not None else 0
-            module.set_rows(start, start + w.shape[0], w)
-            return
-
-        # what are the assigned rows
-        r = rows if rows is not None else slice(None)
-
-        # basically lm_head.weight[rows] = src inplace (a quantized weight into a plain layer, like
-        # the embedding table of a GGUF, is dequantized on the way in)
-        # (straight into the layer's dtype: bf16, or fp16 on a GPU without bf16)
-        target = getattr(module, attr)
-        target[r].copy_(src.dequantize(target.dtype) if quantized else src)
-
-        # remember it was filled, so we can check nothing was missed at the end
-        loaded.add(f"{path}.{attr}")
-
-    def has_target(name_):
-        # does the model have this tensor? A QLinear's weight isn't an nn.Parameter
-        path, _, attr = name_.rpartition(".")
-        try:
-            module = model.get_submodule(path)
-        except AttributeError:
-            return False
-        return getattr(module, attr, None) is not None or (isinstance(module, qlinear) and attr == "weight")
-
-    def load_tensor(fh, key):
-        # one checkpoint tensor (this GPU's slice of it) into the model
-        name_ = key.removeprefix("model.")
-
-        ### MoE: separate tensors per expert go into the layer's stacked w13 / w2 ###
-        if m := EXPERT_KEY.fullmatch(name_):
-            moe = model.layers[int(m[1])].mlp
-            if moe.load_expert(int(m[2]), m[3], fh, key, tp_rank, tp_size):
-                loaded.add(f"layers.{m[1]}.mlp.{'w2' if m[3] == 'down_proj' else 'w13'}")
-
-        ### q/k/v and gate/up: each goes into its row range of the fused projection.
-        ### load_shard still sees the original name, so under tensor parallelism it
-        ### returns THIS GPU's slice of q (or k, ...), and each GPU's fused weight
-        ### ends up [its q heads; its k heads; its v heads], never a cut of the stack
-        elif m := FUSED_KEY.fullmatch(name_):
-            module = model.get_submodule(m[1])
-            fused, part = FUSED_PARTS[m[2]]
-            sizes = module.qkv_sizes if fused == "qkv_proj" else module.gate_up_sizes
-            start = sum(sizes[:part])
-            assign(f"{m[1]}.{fused}", m[3], load_shard(fh, key, tp_rank, tp_size),
-                   rows=slice(start, start + sizes[part]))
-
-        ### lm_head and the embedding table under tensor parallel: this GPU's rows of the ###
-        ### vocabulary. The last GPU's slice can be short; its spare rows stay zero, and ###
-        ### Model.logits drops their scores ###
-        elif tp_size > 1 and (name_ == "embed_tokens.weight" or (name_ == "lm_head.weight" and not model.tie)):
-            module = name_.removesuffix(".weight")
-            sl = fh.get_slice(key)
-            n = model.embed_tokens.num_embeddings       # lm_head has the same number of rows
-            lo, hi = tp_rank * n, min((tp_rank + 1) * n, sl.get_shape()[0])
-
-            # a quantized lm_head has no weight to zero: QLinear leaves rows it wasn't given at zero
-            for p in model.get_submodule(module).parameters():
-                p.zero_()
-            assign(module, "weight", sl[lo:hi], rows=slice(0, hi - lo))
-
-        # everything else: a parameter with the same name (norms, embedding, o_proj, ...)
-        elif has_target(name_):
-            path, _, attr = name_.rpartition(".")
-            assign(path, attr, load_shard(fh, key, tp_rank, tp_size))
-
-        # the checkpoint has it, we don't (e.g. lm_head.weight on a tied model)
-        else:
-            unused.append(key)
-
-    pending = {}        # quantized layers waiting for the rest of their parts: {layer: {part: tensor}}
-
-    def is_part(fh, key):
-        # one of a quantized layer's tensors? FP8's weight has a plain name, so that one goes by dtype
-        part = key.rpartition(".")[2]
-        return part in parts_of and (part != "weight" or fh.get_slice(key).get_dtype() == "F8_E4M3")
-
-    def load_part(fh, key):
-        """
-        A quantized layer's parts (X.qweight, X.scales, ...) are separate checkpoint tensors, not always
-        in the same file. Hold them until the last one arrives, then decode them into one weight and
-        load that as the X.weight it stands for
-        """
-        layer, _, part = key.rpartition(".")
-        parts = pending.setdefault(layer, {})
-        parts[part] = fh.get_tensor(key)
-        if len(parts) < len(parts_of):
-            return
-        del pending[layer]
-        w = tq.HF_QUANT_DECODERS[method](*(parts[p] for p in parts_of))
-        name = layer + ".weight"
-
-        # experts too: SparseMoE keeps them in their own format (GPTQ / AWQ at 4 bits; FP8 as Q8_0)
-        load_tensor(tq.TensorFile({name: w}), name)
-
-    with torch.no_grad():
-        if gguf:
-            ### GGUF: dense tensors through the same path as safetensors; experts in their own format ###
-            for key, kind, tensors in tq.read_gguf(gguf):
-                if kind == "dense":
-                    load_tensor(tq.TensorFile({key: tensors}), key)
-                    continue
-                layer, proj = int(key.split(".")[2]), key.rsplit(".", 1)[1]
-                moe = model.layers[layer].mlp
-                # tensors: all of this layer's experts stacked [E, N, K], indexed expert by expert
-                for e in range(tensors.shape[0]):
-                    moe.load_expert_weight(e, proj, tensors[e], tp_rank, tp_size)
-                loaded.add(f"layers.{layer}.mlp.{'w2' if proj == 'down_proj' else 'w13'}")
-        else:
-            for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
-                with safe_open(f, "pt", device=f"cuda:{torch.cuda.current_device()}") as fh:
-                    for key in fh.keys():
-                        (load_part if is_part(fh, key) else load_tensor)(fh, key)
-            assert not pending, f"quantized layers missing some of their {parts_of}: {list(pending)[:3]}"
-
-    ### quantized layers hold their weights outside nn.Parameters: check those got every row ###
-    ### (the last GPU's vocabulary slice may be short, its padding rows are never filled) ###
-    for path, mod in model.named_modules():
-        if isinstance(mod, qlinear):
-            mod.merge_segments()
-        if isinstance(mod, qlinear) and not (path == "lm_head" and mod.segments):
-            assert mod.rows_filled() == mod.out_features, \
-                f"{path}: the checkpoint filled {mod.rows_filled()} of {mod.out_features} rows"
-
-    ### a weight the checkpoint never filled would silently stay random, so fail loudly ###
-    ### (usually a new architecture whose names don't match ours) ###
-    missing = sorted(set(params) - loaded)
-    assert not missing, f"{len(missing)} parameters not found in the checkpoint, e.g. {missing[:3]}"
-
-    ### the other direction: checkpoint tensors we have no place for. Harmless for a ###
-    ### tied lm_head, but e.g. Qwen1.5-MoE's shared_expert would be silently dropped ###
-    if unused and tp_rank == 0:
-        warnings.warn(f"ignored {len(unused)} checkpoint tensors, e.g. {unused[:3]}")
-    return model.eval()
-
-def to_gpu(data, dtype=None) -> torch.Tensor:
+def to_gpu(data, dtype=None):
     """
     Host data (a list or numpy array) -> a GPU tensor, Nonblocking
     """
@@ -1725,7 +375,7 @@ def sample(logits, params: list[SamplingParams], token_ids: list[list[int]] | No
     # so we can make one kernel to fuse together the small launches. although if 
     # K is large (no top-p/k) then it doesnt matter as work and memory traffic
     # increase with K and processing logits dominate the launch overhead
-    if TRITON_KERNELS and K <= 1024:
+    if ctx.TRITON_KERNELS and K <= 1024:
         return tk.sample_from_topk(sorted_logits, idx, temp, top_k, top_p)
 
     # Scale
@@ -1766,6 +416,24 @@ class PackedBatch:
     fill_rows: list[int]     # input rows holding a placeholder token (see Request.pending) ...
     fill_src: list[int]      # ... and where its real id sits in prev_tokens
 
+def kv_groups(cache_spec):
+    """
+    Split the model's attention layers into layer groups for the KV cache
+
+    this just checks how many sliding window layers we have, how many full attention layers
+    we have and then the GCD of them. i.e. if we have 24 sliding attention layers and 8 full attention
+    the GCD is just 8. Then we group together into 3 groups of sliding (for a total of 24) and 1 group
+    of full attention
+    """
+    by_spec: dict = {}
+    for path, spec in cache_spec:
+        by_spec.setdefault(spec, []).append(path)
+    shapes = {(spec.num_kv_heads, spec.head_dim) for spec in by_spec}
+    assert len(shapes) == 1, f"KV layer groups share their tensors, so need one KV shape, this model has {shapes}"
+
+    S = math.gcd(*(len(paths) for paths in by_spec.values()))
+    return [(spec, paths[i:i + S]) for spec, paths in by_spec.items() for i in range(0, len(paths), S)]
+
 class ModelRunner:
     """
     Make the schedulers decisions into GPU tensors and run the model
@@ -1783,28 +451,31 @@ class ModelRunner:
 
         t = time.time()
         self.model = load_model(
-            cfg.model, cfg.dtype, cfg.max_model_len, TP_RANK, TP_SIZE, cfg.expert_parallel, cfg.quantize, cfg.gguf
+            cfg.model, cfg.dtype, cfg.max_model_len, ctx.TP_RANK, ctx.TP_SIZE, cfg.expert_parallel, cfg.quantize, cfg.gguf
         )
-        if TP_RANK == 0:
+        if ctx.TP_RANK == 0:
             print(f"[tinyserve] model weights: {torch.cuda.memory_allocated() / 2**30:.2f} GiB"
-                  f"{' per GPU' if TP_SIZE > 1 else ''}, loaded in {time.time() - t:.1f}s")
+                  f"{' per GPU' if ctx.TP_SIZE > 1 else ''}, loaded in {time.time() - t:.1f}s")
 
         # get the model config
         mc = self.model.cfg
 
         # MoE layers, if any. The reference expert loop syncs with the host for
         # every expert, which a CUDA graph can't record, so it runs eagerly
-        self.moe = [l.mlp for l in self.model.layers if isinstance(l.mlp, SparseMoE)]
+        self.moe = [m for m in self.model.modules() if isinstance(m, SparseMoE)]
         if self.moe and not cfg.use_triton_kernels and cfg.use_cuda_graphs:
-            if TP_RANK == 0:
+            if ctx.TP_RANK == 0:
                 warnings.warn("MoE with --no-triton-kernels uses the python expert loop, "
                               "which can't be CUDA graphed: running decode eagerly")
             cfg.use_cuda_graphs = False
 
-        # Get metadata (per GPU: with tensor parallel these are already divided by tp)
-        self.H, self.Hkv = mc.num_attention_heads, mc.num_key_value_heads
-        self.D = getattr(mc, "head_dim", None) or mc.hidden_size // self.H
-        self.num_layers = mc.num_hidden_layers
+        # Which layer needs which cache, [(module path, models.KVCache)], from the model itself
+        # (per GPU: with tensor parallel the head counts are already divided by tp)
+        self.cache_spec = self.model.cache_spec()
+
+        # and those layers in groups of equal size that share one pool of pages, each group
+        # with its own page tables (see kv_groups and tinysched.KVCacheManager)
+        self.kv_groups = kv_groups(self.cache_spec)
 
         # set global var for attention, and whether layers use the fused kernels
         ATTENTION_BACKENDS = {
@@ -1813,17 +484,16 @@ class ModelRunner:
             "triton": triton_attention,
         }
 
-        global ATTN_FN, TRITON_KERNELS, TP_P2P
-        ATTN_FN = ATTENTION_BACKENDS[cfg.attention_backend]
-        TRITON_KERNELS = cfg.use_triton_kernels
+        ctx.ATTN_FN = ATTENTION_BACKENDS[cfg.attention_backend]
+        ctx.TRITON_KERNELS = cfg.use_triton_kernels
 
-        if TP_SIZE > 1 and cfg.p2p_all_reduce:
-            if tc.P2PAllReduce.supported(TP_SIZE):
-                TP_P2P = tc.P2PAllReduce(TP_CPU_GROUP, TP_RANK, TP_SIZE, 
+        if ctx.TP_SIZE > 1 and cfg.p2p_all_reduce:
+            if tc.P2PAllReduce.supported(ctx.TP_SIZE):
+                ctx.TP_P2P = tc.P2PAllReduce(TP_CPU_GROUP, ctx.TP_RANK, ctx.TP_SIZE, 
                                          max_elems=cfg.max_num_batched_tokens * mc.hidden_size)
-                if TP_RANK == 0:
-                    print(f"[tinyserve] P2P all-reduce tuned: {TP_P2P.tuning}")
-            elif TP_RANK == 0:
+                if ctx.TP_RANK == 0:
+                    print(f"[tinyserve] P2P all-reduce tuned: {ctx.TP_P2P.tuning}")
+            elif ctx.TP_RANK == 0:
                 warnings.warn("GPUs can't access each other's memory (no P2P), or this torch has no "
                               "symmetric memory: using NCCL all-reduce")
                 
@@ -1839,9 +509,9 @@ class ModelRunner:
 
         # create some dummy inputs to act as our buffers
         self.input_ids, self.positions = z(N, dt=torch.int64), z(N, dt=torch.int64)
-        self.slot_mapping = z(N, dt=torch.int64)
+        self.slot_mapping = z(len(self.kv_groups), N, dt=torch.int64)    # [group, token]
         self.query_start_loc, self.cu_seqlens_k = z(S + 1), z(S + 1)
-        self.block_table = z(S, self.max_blocks_per_seq)
+        self.block_table = z(len(self.kv_groups), S, self.max_blocks_per_seq)   # [group, request, block]
 
         # Place to store graphs: ("decode", batch size) or ("mixed", token count)
         # -> (graph, its output buffer), see capture_cuda_graphs
@@ -1889,16 +559,30 @@ class ModelRunner:
         ### if we are using attention backend 
         if self.cfg.attention_backend == "triton":
 
-            ### Trigger autotuning for both prefill and decode
-            best = tk.autotune_prefill_attention(self.H, self.Hkv, self.D, self.cfg.block_size,
-                                                 self.cfg.dtype, self.cfg.max_num_batched_tokens)
-            tk.autotune_decode_attention(self.H, self.Hkv, self.D, self.cfg.block_size,
-                                         self.cfg.dtype, self.cfg.max_model_len)
-            
-            if TP_RANK == 0:
-                print(f"[tinyserve] triton attention autotuned (prefill: {best})")
+            ### Trigger autotuning for both prefill and decode, once per distinct attention shape
+            for spec in dict.fromkeys(s for _, s in self.cache_spec):
+                best = tk.autotune_prefill_attention(spec.num_heads, spec.num_kv_heads, spec.head_dim,
+                                                     self.cfg.block_size, self.cfg.dtype,
+                                                     self.cfg.max_num_batched_tokens, window=spec.window)
+                tk.autotune_decode_attention(spec.num_heads, spec.num_kv_heads, spec.head_dim,
+                                             self.cfg.block_size, self.cfg.dtype, self.cfg.max_model_len, 
+                                             window=spec.window)
+
+                if ctx.TP_RANK == 0:
+                    print(f"[tinyserve] triton attention autotuned (prefill: {best})")
 
         torch.cuda.synchronize()
+
+    def max_request_blocks(self):
+        """
+        The most pages one request can hold at once, over all layer groups: a full attention
+        group every block up to max_model_len, a sliding window group (it gives pages back as its
+        window passes them, see tinysched) the window plus one step's new tokens
+        """
+        bs, longest_step = self.cfg.block_size, self.cfg.max_num_batched_tokens
+        return sum(self.max_blocks_per_seq if spec.window is None
+                   else min(self.max_blocks_per_seq, -(-(spec.window + longest_step) // bs) + 1)
+                   for spec, _ in self.kv_groups)
 
     @torch.inference_mode()
     def allocate_kv_cache(self):
@@ -1908,9 +592,8 @@ class ModelRunner:
         the rest to KV (upto the set gpu_memory_utilization)
         """
 
-        # Ensure our ATTN_META is just None for now
-        global ATTN_META
-        ATTN_META = None
+        # Ensure our ctx.ATTN_META is just None for now
+        ctx.ATTN_META = None
 
         # Triton kernels autotune on first use, which allocates benchmarking
         # scratch, so get that out of the way before measuring the peak
@@ -1951,93 +634,83 @@ class ModelRunner:
         # Never allocate more than is actually free though
         budget = min(budget, free + reserved - peak - holes)
 
-        # Bytes for one page id across every layer:
-        #   2 (K and V) * L * tokens/page * Hkv * D * 2 bytes (fp16/bf16)
-        bytes_per_block = 2 * self.num_layers * self.cfg.block_size * self.Hkv * self.D * 2
+        # Bytes for one page id: a page is one row of each of the S layer slots (every layer group
+        # has S layers, and layer j of every group shares slot j, see kv_groups):
+        #   S * 2 (K and V) * tokens/page * Hkv * D * 2 bytes (fp16/bf16)
+        spec, layers = self.kv_groups[0]
+        S = len(layers)
+        bytes_per_block = S * 2 * self.cfg.block_size * spec.num_kv_heads * spec.head_dim * 2
+
+        # The most pages one request ever holds: a full attention group keeps every block up to
+        # max_model_len, a sliding window group only its window (+ one step's tokens) at a time
+        per_request = self.max_request_blocks()
 
         # Fit as many pages as the budget allows, but never more than
-        # "every seq slot filled to max_model_len" plus page 0 (the null page).
+        # "every seq slot holding as much as it can" plus page 0 (the null page).
         num_blocks = min(int(budget // bytes_per_block),
-                         self.cfg.max_num_seqs * self.max_blocks_per_seq + 1)
+                         self.cfg.max_num_seqs * per_request + 1)
 
         # Tensor parallel: every rank must use the same page count, since rank 0's
         # one block table addresses all of them. Free memory can differ per GPU
         # so everyone takes the smallest case
-        if TP_SIZE > 1:
+        if ctx.TP_SIZE > 1:
             t = torch.tensor([num_blocks], device="cuda")
             dist.all_reduce(t, op=dist.ReduceOp.MIN)
             num_blocks = int(t.item())
 
         # After reserving page 0, the pool must still hold one max-length sequence.
-        assert (num_blocks - 1) * self.cfg.block_size >= self.cfg.max_model_len, \
+        assert num_blocks - 1 >= per_request, \
             "not enough GPU memory for even one max_model_len sequence"
 
-        # One tensor per layer: [K|V, page, offset, kv_head, dim].
-        # Same page-id space in every layer, so one block_table serves all of them.
-        for layer in self.model.layers:
-            layer.self_attn.kv_cache = torch.zeros(
-                2, num_blocks, self.cfg.block_size, self.Hkv, self.D,
-                dtype=self.cfg.dtype, device="cuda")
+        # S tensors, the layer slots: [K|V, page, offset, kv_head, dim]. Layer j of every group
+        # gets slot j as its .kv_cache (and its group's index, to find its page table in
+        # ctx.ATTN_META). A page belongs to one group at a time, so the groups never collide
+        slots = [torch.zeros(2, num_blocks, self.cfg.block_size, spec.num_kv_heads, spec.head_dim,
+                             dtype=self.cfg.dtype, device="cuda") for _ in range(S)]
+        for g, (_, paths) in enumerate(self.kv_groups):
+            for j, path in enumerate(paths):
+                layer = self.model.get_submodule(path)
+                layer.kv_cache, layer.kv_group = slots[j], g
 
-        if TP_RANK == 0:
+        if ctx.TP_RANK == 0:
             print(f"[tinyserve] KV cache: {num_blocks} blocks x {self.cfg.block_size} tokens = "
                   f"{num_blocks * self.cfg.block_size:,} tokens "
-                  f"({num_blocks * bytes_per_block / 2**30:.1f} GB{' per GPU' if TP_SIZE > 1 else ''})")
+                  f"({num_blocks * bytes_per_block / 2**30:.1f} GB{' per GPU' if ctx.TP_SIZE > 1 else ''})")
+            if len(self.kv_groups) > 1 or spec.window is not None:
+                kinds = [f"window {s.window}" if s.window else "full attention" for s, _ in self.kv_groups]
+                print(f"[tinyserve] KV layer groups ({S} layers each): {', '.join(kinds)}. "
+                      f"A request holds at most {per_request} blocks (full attention everywhere: "
+                      f"{len(self.kv_groups) * self.max_blocks_per_seq})")
             # how many requests fit at once if every one used the full context
             print(f"[tinyserve] maximum concurrency for {self.cfg.max_model_len:,} tokens per request: "
-                  f"{(num_blocks - 1) * self.cfg.block_size / self.cfg.max_model_len:.2f}x")
+                  f"{(num_blocks - 1) / per_request:.2f}x")
         
         return num_blocks
 
-    def _pack(self, batch: list[ScheduledRequest], pad_to: int = 0, pad_tokens: int = 0) -> "PackedBatch":
+    def _pack(self, batch: list[ScheduledRequest], pad_to: int = 0, pad_tokens: int = 0):
         """
         Pack this step's inputs as plain lists / numpy, _upload then copies them into
         the persistent buffers the model/graphs read. Under Tensor Parallelism, this is 
         exactly what rank 0 broadcasts each step, the other ranks never see a Request object
-
-        A decode batch is "how many live requests each produce one new
-        token this step":
-
-            A already has 40 tokens -> run token 41
-            B already has 12 tokens -> run token 13
-            C already has  7 tokens -> run token  8
-
-            num_new = 1 for each
-            T = 3
-            q = [qA, qB, qC]          packed
-            kv_len = 41, 13, 8        each attends over its own prefix
-
-        Next step, if all three still run, T=3 again. A graph captured at
-        batch size 4 serves this by adding one dummy row.
-
-        Padding, to match a captured CUDA graph:
-            pad_to:      (decode graphs) add dummy 1-token requests up to pad_to requests
-            pad_tokens:  (mixed graphs) add token rows that belong to no request up to
-                         pad_tokens tokens, and empty requests (q_len 0) up to the
-                         graph's request count, mixed_num_seqs(pad_tokens)
-
-        Additionally when preparing this batch, it is actually for step n+1, the actual
-        prediction of the next token in step n is currently in flight. So when we append our
-        ids, we dont actually have the last one yet... So we give it a placeholder, and then 
-        when we actually go to _upload the next step to the model we grab those right then and there
-        
         """
         bs = self.cfg.block_size
         num_seqs = max(len(batch), pad_to, self.mixed_num_seqs(pad_tokens) if pad_tokens else 0)
 
         # packed streams we will copy onto the gpu buffers
-        ids, pos, slots, logit_rows = [], [], [], []
+        G = len(self.kv_groups)
+        ids, pos, logit_rows = [], [], []
+        slots = [[] for _ in range(G)]   # one slot mapping per layer group (each has its own pages)
         fill_rows, fill_src = [], []
         qsl, seq_lens = [0], [] # qsl starts at 0; we append the rest
 
-        # page table for real + dummy rows (padding rows point at the null page 0)
-        bt = np.zeros((num_seqs, self.max_blocks_per_seq), dtype=np.int32)
+        # page tables, one per layer group, for real + dummy rows (padding rows point at the null page 0)
+        bt = np.zeros((G, num_seqs, self.max_blocks_per_seq), dtype=np.int32)
 
         # prepare batches (each sample in the batch is one of the ScheduledRequest)
         for i, s in enumerate(batch):
             start, n = s.num_computed, s.num_new          # already-have-KV, this-step queries
             p = np.arange(start, start + n)               # absolute positions = q_pos
-            blocks = np.asarray(s.req.block_ids)          # what are these requests block_ids
+            tables = [np.asarray(b) for b in s.req.block_ids]   # this request's page table in each group
 
             # pack together each batch into a single stream
             ids.extend(s.req.token_ids[start:start + n])  # packed input ids
@@ -2050,12 +723,14 @@ class ModelRunner:
             # position embeds restart from 0 for every sample
             pos.extend(p.tolist())                        # RoPE / causal positions
 
-            # slot = page * bs + offset, destination of index_copy_ for each new token
-            slots.extend((blocks[p // bs] * bs + p % bs).tolist())
+            # slot = page * bs + offset, destination of index_copy_ for each new token, in each
+            # group's own pages (this step's positions are never ones a window gave back)
+            for g, blocks in enumerate(tables):
+                slots[g].extend((blocks[p // bs] * bs + p % bs).tolist())
+                bt[g, i, : len(blocks)] = blocks          # page-table row
 
             qsl.append(qsl[-1] + n)                       # request i owns q[qsl[i]:qsl[i+1]]
             seq_lens.append(start + n)                    # kv_len after this step's write
-            bt[i, : len(blocks)] = blocks                 # page-table row
             logit_rows.append(qsl[-1] - 1)                # last packed row -> sample logits here
 
         # Dummy decode request so T and B match the captured graph, slot 0 writes
@@ -2065,7 +740,8 @@ class ModelRunner:
         for _ in range(len(batch), pad_to):
             ids.append(0)
             pos.append(0)
-            slots.append(0)
+            for s in slots:
+                s.append(0)
             qsl.append(qsl[-1] + 1)
             seq_lens.append(1)
 
@@ -2078,7 +754,7 @@ class ModelRunner:
         if pad_tokens:
             ids += [0] * (pad_tokens - len(ids))
             pos += [0] * (pad_tokens - len(pos))
-            slots += [0] * (pad_tokens - len(slots))
+            slots = [s + [0] * (pad_tokens - len(s)) for s in slots]
             qsl += [qsl[-1]] * (num_seqs - len(seq_lens))
             seq_lens += [0] * (num_seqs - len(seq_lens))
             max_query_len = pad_tokens   # the graph has to serve prefill chunks: run the prefill launch
@@ -2093,16 +769,16 @@ class ModelRunner:
         # persistent buffers: fixed addresses for CUDA graphs
         self.input_ids[:T].copy_(to_gpu(p.ids, torch.int64))
         self.positions[:T].copy_(to_gpu(p.pos, torch.int64))
-        self.slot_mapping[:T].copy_(to_gpu(p.slots, torch.int64))
+        self.slot_mapping[:, :T].copy_(to_gpu(np.asarray(p.slots), torch.int64))
         self.query_start_loc[: B + 1].copy_(to_gpu(p.qsl, torch.int32))
         self.cu_seqlens_k[: B + 1].copy_(to_gpu([0] + np.cumsum(p.seq_lens).tolist(), torch.int32))
-        self.block_table[:B].copy_(to_gpu(p.bt))
+        self.block_table[:, :B].copy_(to_gpu(p.bt))
 
         # Placeholder tokens: their ids were sampled last step and never left the
         # GPU, copy them into place on the GPU. Under tensor parallelism only rank 0
         # sampled, so it broadcasts them first (every rank sees the same fill_rows)
         if p.fill_rows:
-            if TP_SIZE > 1:
+            if ctx.TP_SIZE > 1:
                 dist.broadcast(self.prev_tokens, src=0)
             rows, src = to_gpu(p.fill_rows, torch.int64), to_gpu(p.fill_src, torch.int64)
             self.input_ids[rows] = self.prev_tokens[src]
@@ -2110,18 +786,23 @@ class ModelRunner:
         # build the attn metadata
         max_seq = self.cfg.max_model_len if for_graph else max(p.seq_lens)
 
-        meta = AttnMetadata(
-            self.slot_mapping[:T],
-            self.query_start_loc[: B + 1],
-            self.cu_seqlens_k[: B + 1],
-            self.block_table[:B],
-            B,
-            p.max_query_len,
-            max_seq,
-            p.qsl, p.seq_lens, # host copies for torch_ref
-        )
+        # one AttnMetadata per layer group: the same requests and lengths, each with its own
+        # pages (slot_mapping, block_table). A layer reads ctx.ATTN_META[its group]
+        metas = [
+            AttnMetadata(
+                self.slot_mapping[g, :T],
+                self.query_start_loc[: B + 1],
+                self.cu_seqlens_k[: B + 1],
+                self.block_table[g, :B],
+                B,
+                p.max_query_len,
+                max_seq,
+                p.qsl, p.seq_lens, # host copies for torch_ref
+            )
+            for g in range(len(self.kv_groups))
+        ]
 
-        return T, meta
+        return T, metas
 
     @torch.inference_mode()
     def graph_sizes(self):
@@ -2174,7 +855,6 @@ class ModelRunner:
         counts. Attention is the one that cares how the tokens split into requests,
         and our Triton kernel reads that from the GPU (see tinykernels.paged_attention)
         """
-        global ATTN_META
         t = time.time()
 
         # One workspace pool for every graph. Separate pools would each reserve
@@ -2192,7 +872,7 @@ class ModelRunner:
             # or for mixed, token rows of no request and empty requests.
             # for_graph=True bakes max_seq_len = max_model_len into metadata.
             packed = self._pack([], pad_to=size) if kind == "decode" else self._pack([], pad_tokens=size)
-            T, ATTN_META = self._upload(packed, for_graph=True)
+            T, ctx.ATTN_META = self._upload(packed, for_graph=True)
 
             # Warm-up on the same persistent buffers the graph will use.
             # Pays every lazy workspace alloc for this (T, B, max_seqlen).
@@ -2200,7 +880,7 @@ class ModelRunner:
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool):
-                # Recording: kernels only. input_ids / positions / ATTN_META
+                # Recording: kernels only. input_ids / positions / ctx.ATTN_META
                 # slices are captured by address. Next step we copy_ new
                 # tokens into that same storage and replay.
                 out = self.model(self.input_ids[:T], self.positions[:T])
@@ -2208,7 +888,7 @@ class ModelRunner:
             # output is the captured output buffer, replay overwrites it in place
             self.graphs[(kind, size)] = (g, out)
 
-        if TP_RANK == 0:
+        if ctx.TP_RANK == 0:
             n_mixed = len(self.mixed_sizes())
             print(f"[tinyserve] captured {len(self.graphs) - n_mixed} decode + {n_mixed} mixed "
                   f"CUDA graphs in {time.time() - t:.1f}s")
@@ -2249,7 +929,7 @@ class ModelRunner:
                                 tokens=len(packed.ids), at=time.strftime("%H:%M:%S"))
 
         # tensor parallel: the other GPUs must run this exact step too
-        if TP_SIZE > 1:
+        if ctx.TP_SIZE > 1:
             tp_broadcast(prepared)
 
         return self.forward_logits(packed, mode, size)
@@ -2287,14 +967,13 @@ class ModelRunner:
         """
         The forward pass for one step
         """
-        global ATTN_META
         if mode != "eager":
-            T, ATTN_META = self._upload(packed, for_graph=True)
+            T, ctx.ATTN_META = self._upload(packed, for_graph=True)
             graph, out = self.graphs[(mode, size)]
             graph.replay()                 # one launch, no allocs, same addresses
             return out                     # the buffer captured above
         
-        T, ATTN_META = self._upload(packed, for_graph=False)   # true T, true max(seq_lens)
+        T, ctx.ATTN_META = self._upload(packed, for_graph=False)   # true T, true max(seq_lens)
         return self.model(self.input_ids[:T], self.positions[:T])
 
 def tp_worker(rank: int, cfg: Config, port: int):
@@ -2334,7 +1013,7 @@ def init_tensor_parallel(rank: int, world_size: int, port: int):
 
     ### These are process local globals, Each spawned pythin process has its own copy, so
     ### each rank records its own rank and world size
-    global TP_RANK, TP_SIZE, TP_CPU_GROUP
+    global TP_CPU_GROUP
 
     ### Select this processes GPU, this assumes rank 0 uses gpu 0, rank 1 uses gpu 1, etc... ###
     torch.cuda.set_device(rank)
@@ -2354,7 +1033,7 @@ def init_tensor_parallel(rank: int, world_size: int, port: int):
     TP_CPU_GROUP = dist.new_group(backend="gloo", timeout=datetime.timedelta(days=365))
 
     ### Set this workers global vars for later ###
-    TP_RANK, TP_SIZE = rank, world_size
+    ctx.TP_RANK, ctx.TP_SIZE = rank, world_size
 
 def build_runner(cfg: Config) -> tuple[ModelRunner, int]:
     """
@@ -2406,7 +1085,7 @@ def tp_broadcast(obj=None):
     ### from rank 0!
     return box[0]
 
-def spawn_tp_workers(cfg: Config) -> int:
+def spawn_tp_workers(cfg: Config):
     """
     This is the thing that acutally calles the tp_worker from earlier
 
@@ -2453,10 +1132,9 @@ def release_tensor_parallel(runner: ModelRunner):
     # counts as in use and destroy_process_group waits forever
     runner.graphs.clear()
     torch.cuda.synchronize()
-    global TP_P2P
-    if TP_P2P is not None:
-        TP_P2P.close()
-        TP_P2P = None
+    if ctx.TP_P2P is not None:
+        ctx.TP_P2P.close()
+        ctx.TP_P2P = None
     dist.destroy_process_group()
 
 def stop_tensor_parallel(runner: ModelRunner):
@@ -2504,7 +1182,7 @@ class Detokenizer:
         self.read = 0
         self.released = 0
 
-    def update(self, ids, final) -> str:
+    def update(self, ids, final):
         old = self.tok.decode(
             ids[self.prefix:self.read],
             skip_special_tokens=True,
@@ -2524,7 +1202,7 @@ class Detokenizer:
 
         return delta
 
-def apply_stop_strings(text: str, stop: list[str]) -> tuple[str, bool]:
+def apply_stop_strings(text: str, stop: list[str]):
     """
     Filter generated text against stop strings, preserving streaming safety. 
 
@@ -2606,7 +1284,8 @@ class Engine:
 
         ### (rank 0 only): the CPU-side bookkeeping. Workers don't need any, rank 0 ###
         ### sends them finished block tables with every step (see ModelRunner.run) ###
-        self.kv = KVCacheManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching)
+        self.kv = KVCacheManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching,
+                                 windows=[spec.window for spec, _ in self.runner.kv_groups])
         self.scheduler = Scheduler(cfg, self.kv)
 
         # set up storage for the rest
@@ -2970,7 +1649,7 @@ class AsyncEngine:
             except Exception:
                 traceback.print_exc()
 
-                if TP_SIZE > 1:
+                if ctx.TP_SIZE > 1:
                     print("[tinyserve] a step failed under tensor parallel: the GPUs are no longer in step, shutting down", flush=True)
                     for p in TP_WORKERS:
                         p.kill()
@@ -3012,15 +1691,16 @@ class AsyncEngine:
             print(f"[tinyserve] WATCHDOG: no progress for {time.time() - since:.0f} s with "
                   f"{len(e.scheduler.running)} running / {len(e.scheduler.waiting)} waiting requests. "
                   f"Last step launched: {getattr(e.runner, 'last_launch', None)}", flush=True)
-            if TP_P2P is not None:
+            if ctx.TP_P2P is not None:
                 try:
-                    print(f"[tinyserve] WATCHDOG: P2P all-reduce state on rank 0: {TP_P2P.snapshot()}", flush=True)
+                    print(f"[tinyserve] WATCHDOG: P2P all-reduce state on rank 0: {ctx.TP_P2P.snapshot()}", flush=True)
                 except Exception as ex:
                     print(f"[tinyserve] WATCHDOG: couldn't read the P2P all-reduce state: {ex!r}", flush=True)
             print("[tinyserve] WATCHDOG: Python stacks, rank 0 then the workers:", flush=True)
             faulthandler.dump_traceback(all_threads=True)
             for p in TP_WORKERS:
                 os.kill(p.pid, signal.SIGUSR1)
+                
     async def generate(self, prompt, params: SamplingParams):
         """
         Called by FastAPI for each user request. It acts as an async generator, 
@@ -3131,11 +1811,6 @@ def build_app(engine: AsyncEngine, model_name: str):
             }
 
         def notes(o: Output) -> dict:
-            # non-standard fields, purely for observability (benchmarks/simulate_serving.py's
-            # dashboard reads these via the openai SDK's model_extra, which
-            # preserves unrecognized top-level fields rather than dropping them):
-            # was this request ever preempted to free pages for an older one,
-            # and did its own prompt need more than one step to prefill
             return {"tinyserve_preempted": o.was_preempted,
                     "tinyserve_chunked_prefill": o.was_chunked_prefill}
 
@@ -3161,9 +1836,7 @@ def build_app(engine: AsyncEngine, model_name: str):
                 yield "data: [DONE]\n\n"
             return StreamingResponse(events(), media_type="text/event-stream")
 
-        # Non-stream: drain until finished, return the accumulated text.
-        # If the user didn't request a stream, silently drain the generator 
-        # until finished, then return the entire accumulated result at once.
+
         final = None
         async for o in engine.generate(prompt, params):
             final = o
@@ -3207,10 +1880,6 @@ def build_app(engine: AsyncEngine, model_name: str):
             "total_cached_tokens": eng.total_cached_tokens,
         }
 
-    # Debug/demo endpoint: which request owns each physical KV block right
-    # now, for visualizing the cache (see benchmarks/simulate_serving.py --dashboard).
-    # Walks every block on every call - fine for a demo-scale pool, not
-    # meant to be polled against a many-hundred-thousand-block one.
     @app.get("/metrics/blocks")
     async def metrics_blocks():
         kv = engine.engine.kv
@@ -3225,7 +1894,7 @@ def build_app(engine: AsyncEngine, model_name: str):
         owner_count: dict[int, int] = {}
         owner_of: dict[int, str] = {}
         for req in s.running:
-            for b in req.block_ids:
+            for b in (b for table in req.block_ids for b in table if b):   # every layer group's pages
                 owner_count[b] = owner_count.get(b, 0) + 1
                 owner_of[b] = req.request_id
 
@@ -3262,15 +1931,13 @@ def build_app(engine: AsyncEngine, model_name: str):
         # ([{"type": "text", "text": ...}, {"type": "image_url", ...}]). This is
         # a text-only server, so keep the text parts and join them.
         messages = [
-            {**m, "content": "".join(p.get("text", "") for p in m["content"]
-                                     if p.get("type") == "text")}
+            {**m, "content": "".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")}
             if isinstance(m.get("content"), list) else m
             for m in body["messages"]
         ]
 
         # Uses the model's tokenizer to convert the JSON array of chat messages
         # into the specific raw string format the model was trained on
-        # (e.g., Llama 3 or ChatML formats).
         prompt = eng.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True,
             **(body.get("chat_template_kwargs") or {}),
